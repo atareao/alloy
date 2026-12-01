@@ -1,5 +1,7 @@
 pub mod common;
+pub mod compose_configs;
 pub mod digest;
+pub mod engine;
 pub mod handlers;
 pub mod health_guard;
 pub mod history;
