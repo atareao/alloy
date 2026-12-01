@@ -28,5 +28,5 @@
 - [x] `docs/compose-inline-configs.md` (qué es, ficheros, config, deploy co1 con `:/stacks:ro`, decisiones, follow-ups).
 - [x] Nota de despliegue para el stack de alloy en co1 (repo infra): mount `/home/lorenzo/docker/dockge/stacks:/stacks:ro` + `ALLOY_COMPOSE_STACKS_DIR=/stacks` (en docs/ y PLAN-035; el cambio del stack vive en el repo infra).
 - [x] Fixes del review de @rust-reviewer (CHANGES_REQUESTED): cobertura de escenarios 9/10 del spec (upload fallido + rollback con materialización antes del start, vía `FakeEngine.failing_on`), `.await` en `FixtureCleanup::drop`, `..`/`.` fail-closed en `config_files` y `target`, split de `config_files` sólo por `,`, `mode`/`uid`/`gid`/`content` inválidos ⇒ `Parse`, `${VAR?err}` y defaults anidados fail-closed, `.env` con `export` y comentarios inline, target duplicado ⇒ `Parse`, y limitaciones documentadas (metadatos de dirs del tar, I/O síncrono).
-- [ ] Verificación contra PLAN-035 e issue #222 (criterios de aceptación).
+- [x] Verificación contra PLAN-035 e issue #222 (criterios de aceptación).
 - [ ] `openspec archive compose-inline-configs --yes` + cleanup del directorio (quirk POST-ARCHIVE).
