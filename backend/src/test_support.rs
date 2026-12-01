@@ -110,7 +110,7 @@ pub fn fixture_name(prefix: &str) -> String {
     )
 }
 
-async fn ensure_fixture_image(docker: &bollard::Docker) {
+pub async fn ensure_fixture_image(docker: &bollard::Docker) {
     FIXTURE_IMAGE_READY
         .get_or_init(|| async {
             if docker.inspect_image(FIXTURE_IMAGE).await.is_ok() {
@@ -392,6 +392,7 @@ pub fn test_app_state(config: Config, db: DbPool) -> AppState {
         tx: broadcast::channel(8).0,
         oidc_states: Arc::new(Mutex::new(HashMap::new())),
         oidc_metadata: None,
+        compose_stacks_dir: None,
         jwt_validator: JwtValidator::new("http://localhost", "test-client"),
         update_history: Arc::new(Mutex::new(Vec::new())),
         update_policies: Arc::new(Mutex::new(Vec::new())),

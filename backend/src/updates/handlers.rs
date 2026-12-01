@@ -4,14 +4,14 @@ use axum::{
 };
 use bollard::{
     container::{
-        Config, CreateContainerOptions, InspectContainerOptions, ListContainersOptions,
-        NetworkingConfig, RemoveContainerOptions, RenameContainerOptions, RestartContainerOptions,
-        StartContainerOptions, StopContainerOptions,
+        Config, InspectContainerOptions, ListContainersOptions, NetworkingConfig,
+        RestartContainerOptions,
     },
     image::PruneImagesOptions,
     Docker,
 };
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::{broadcast, Mutex, Notify};
@@ -24,7 +24,9 @@ use crate::db::DbPool;
 use crate::models::*;
 use crate::notifications::{notify_all, notify_all_level};
 use crate::state::{RolledBackGuard, TerminalFailed};
+use crate::updates::compose_configs;
 use crate::updates::digest::check_remote_digest_with_docker;
+use crate::updates::engine::RecreateEngine;
 use crate::updates::health_guard::{
     decide_after_verify, effective_health_window, effective_max_attempts, guard_history_status,
     guard_notify_level, may_remove_old_image, outcome_after_post_rollback_verify,
@@ -165,18 +167,19 @@ async fn persist_last_pulled_digest(db_pool: &DbPool, name: &str, digest: Option
 /// `Config.Image`: the container is always recreated by the clean reference
 /// passed in `image_full` (the pull-by-digest + retag step already points
 /// `repo:tag` at the freshly downloaded content).
-pub(crate) async fn recreate_container(
-    docker: &Docker,
+pub(crate) async fn recreate_container<E: RecreateEngine>(
+    engine: &E,
     name: &str,
     cid: &str,
     image_full: &str,
     _digest: Option<&str>,
+    stacks_dir: Option<&std::path::Path>,
 ) -> Result<(), String> {
     // 1. Stop the old container
-    docker
-        .stop_container(cid, None::<StopContainerOptions>)
+    engine
+        .stop(cid)
         .await
-        .map_err(|e| format!("stop failed: {}", e))?;
+        .map_err(|e| format!("stop failed: {e}"))?;
 
     // 2. Rename old container as backup
     let ts = std::time::SystemTime::now()
@@ -184,21 +187,22 @@ pub(crate) async fn recreate_container(
         .unwrap()
         .as_secs();
     let backup_name = format!("{}-old-{}", name, ts);
-    docker
-        .rename_container(
-            cid,
-            RenameContainerOptions {
-                name: backup_name.clone(),
-            },
-        )
+    engine
+        .rename(cid, &backup_name)
         .await
-        .map_err(|e| format!("rename failed: {}", e))?;
+        .map_err(|e| format!("rename failed: {e}"))?;
 
     // 3. Inspect old container to get config
-    let inspect = docker
-        .inspect_container(&backup_name, None::<InspectContainerOptions>)
+    let inspect = engine
+        .inspect(&backup_name)
         .await
-        .map_err(|e| format!("inspect failed: {}", e))?;
+        .map_err(|e| format!("inspect failed: {e}"))?;
+    // Labels del inspect: base de la detección de configs inline de compose.
+    let labels = inspect
+        .config
+        .as_ref()
+        .and_then(|c| c.labels.clone())
+        .unwrap_or_default();
 
     // 4. Build new config from old one, modifying the image reference.
     // Always use the clean `repo:tag` form — never persist the `@sha256` pin.
@@ -223,20 +227,30 @@ pub(crate) async fn recreate_container(
     }
 
     // 5. Create new container with same name
-    let create_opts = CreateContainerOptions {
-        name: name.to_string(),
-        platform: None,
-    };
-    docker
-        .create_container(Some(create_opts), config)
+    engine
+        .create(name, config)
         .await
-        .map_err(|e| format!("create failed: {}", e))?;
+        .map_err(|e| format!("create failed: {e}"))?;
+
+    // 5.b Materializar los `configs:` inline de Docker Compose (issue #222):
+    // el engine no los expone en el spec del contenedor, así que hay que
+    // inyectarlos en el rootfs del contenedor nuevo ANTES de arrancarlo.
+    // Fail-closed: cualquier error aborta la recreación restaurando el backup.
+    if let Err(e) = materialize_inline_configs(engine, name, &labels, stacks_dir).await {
+        tracing::warn!(
+            "recreate_container: materialización de configs inline falló para '{}': {e} — rollback al backup",
+            name
+        );
+        let _ = engine.remove(name).await;
+        let _ = engine.rename(&backup_name, name).await;
+        let _ = engine.start(name).await;
+        return Err(format!(
+            "materialización de configs inline falló, rollback realizado: {e}"
+        ));
+    }
 
     // 6. Start new container
-    if let Err(e) = docker
-        .start_container::<String>(name, None::<StartContainerOptions<String>>)
-        .await
-    {
+    if let Err(e) = engine.start(name).await {
         // If start fails, attempt rollback: remove the new container,
         // restore backup name, restart old container
         tracing::warn!(
@@ -244,29 +258,48 @@ pub(crate) async fn recreate_container(
             name,
             e
         );
-        let _ = docker
-            .remove_container(name, None::<RemoveContainerOptions>)
-            .await;
-        let _ = docker
-            .rename_container(
-                &backup_name,
-                RenameContainerOptions {
-                    name: name.to_string(),
-                },
-            )
-            .await;
-        let _ = docker
-            .start_container::<String>(name, None::<StartContainerOptions<String>>)
-            .await;
+        let _ = engine.remove(name).await;
+        let _ = engine.rename(&backup_name, name).await;
+        let _ = engine.start(name).await;
         return Err(format!("start failed, rollback attempted: {}", e));
     }
 
     // 7. Remove old backup container
-    let _ = docker
-        .remove_container(&backup_name, None::<RemoveContainerOptions>)
-        .await;
+    let _ = engine.remove(&backup_name).await;
 
     Ok(())
+}
+
+/// Detecta y materializa los `configs:` inline de Docker Compose en el rootfs
+/// del contenedor recién creado (antes del `start`).
+///
+/// No-op si el contenedor no es de compose o su servicio no usa configs
+/// inline. Un solo tarball (dirs padre a 0755 + ficheros con su
+/// `mode`/`uid`/`gid`) extraído en `/`. Cualquier error de plan/subida se
+/// propaga para activar el fail-closed de [`recreate_container`].
+async fn materialize_inline_configs<E: RecreateEngine>(
+    engine: &E,
+    name: &str,
+    labels: &HashMap<String, String>,
+    stacks_dir: Option<&std::path::Path>,
+) -> Result<(), String> {
+    let service = labels
+        .get(LABEL_COMPOSE_SERVICE)
+        .map(String::as_str)
+        .unwrap_or("");
+    let plan = compose_configs::plan_inline_configs(labels, service, stacks_dir)
+        .map_err(|e| e.to_string())?;
+    if plan.is_empty() {
+        return Ok(());
+    }
+    tracing::debug!(
+        "recreate_container: materializando {} config(s) inline en '{name}'",
+        plan.len()
+    );
+    let tarball = compose_configs::build_tar(&plan).map_err(|e| e.to_string())?;
+    engine
+        .upload_archive(name, "/", bytes::Bytes::from(tarball))
+        .await
 }
 
 /// Resultado de la guarda de arranque aplicada a una política.
@@ -301,23 +334,26 @@ pub(crate) fn guard_params(policy: &UpdatePolicy, settings: &Settings) -> (u32, 
 /// Delega en [`recreate_container`] (mecanismo único de recreación) usando el
 /// digest persistido como referencia de imagen: nunca un tag frágil
 /// `rollback-<ts>`.
-pub(crate) async fn rollback_to_digest(
-    docker: &Docker,
+pub(crate) async fn rollback_to_digest<E: RecreateEngine>(
+    engine: &E,
     name: &str,
     old_digest: &str,
+    stacks_dir: Option<&std::path::Path>,
 ) -> Result<(), String> {
     let reference = rollback_reference(old_digest);
     if reference.is_empty() {
         return Err("no hay digest previo para el rollback".to_string());
     }
-    let cid = docker
-        .inspect_container(name, None::<InspectContainerOptions>)
+    let cid = engine
+        .inspect(name)
         .await
         .ok()
         .and_then(|r| r.id)
         .filter(|c| !c.is_empty())
         .ok_or_else(|| format!("no se pudo inspeccionar '{}' para el rollback", name))?;
-    recreate_container(docker, name, &cid, &reference, Some(&reference)).await
+    // El mecanismo único de recreación materializa también los configs inline
+    // de compose (issue #222): el rollback hereda el fix.
+    recreate_container(engine, name, &cid, &reference, Some(&reference), stacks_dir).await
 }
 
 /// Ejecuta la guarda de arranque sano sobre un contenedor ya recreado con la
@@ -345,6 +381,7 @@ pub(crate) async fn run_start_guard(
     max_attempts: u32,
     interval_secs: u64,
     window_secs: u64,
+    stacks_dir: Option<&std::path::Path>,
 ) -> Result<GuardRun, AppError> {
     let max_attempts = max_attempts.max(1);
     let mut attempts = 0u32;
@@ -407,7 +444,7 @@ pub(crate) async fn run_start_guard(
         crate::updates::digest::short_digest(old_digest)
     );
 
-    let rolled_back = rollback_to_digest(docker, name, old_digest).await;
+    let rolled_back = rollback_to_digest(docker, name, old_digest, stacks_dir).await;
     if let Err(e) = &rolled_back {
         tracing::error!("update-guard [{}]: rollback falló: {}", name, e);
     }
@@ -482,8 +519,9 @@ pub(crate) async fn apply_with_guard(
     interval_secs: u64,
     window_secs: u64,
     rollback_on_failure: bool,
+    stacks_dir: Option<&std::path::Path>,
 ) -> Result<GuardRun, AppError> {
-    recreate_container(docker, name, cid, image_full, manifest_digest)
+    recreate_container(docker, name, cid, image_full, manifest_digest, stacks_dir)
         .await
         .map_err(AppError::Docker)?;
 
@@ -501,6 +539,7 @@ pub(crate) async fn apply_with_guard(
         max_attempts,
         interval_secs,
         window_secs,
+        stacks_dir,
     )
     .await
 }
@@ -644,8 +683,10 @@ struct PendingUpdate {
     compose_project: Option<String>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn update_container_h(
     State(docker): State<Docker>,
+    State(compose_stacks_dir): State<Option<PathBuf>>,
     State(settings): State<Arc<Mutex<Settings>>>,
     State(update_history): State<Arc<Mutex<Vec<UpdateHistoryEntry>>>>,
     State(db_pool): State<DbPool>,
@@ -762,6 +803,7 @@ pub async fn update_container_h(
         guard_interval,
         guard_window,
         rollback_on_failure,
+        compose_stacks_dir.as_deref(),
     )
     .await
     {
@@ -880,6 +922,7 @@ pub(crate) fn guard_outcome_message(outcome: GuardOutcome) -> &'static str {
 
 pub async fn update_all_h(
     State(docker): State<Docker>,
+    State(compose_stacks_dir): State<Option<PathBuf>>,
     State(settings): State<Arc<Mutex<Settings>>>,
     State(update_history): State<Arc<Mutex<Vec<UpdateHistoryEntry>>>>,
     State(db_pool): State<DbPool>,
@@ -1004,6 +1047,7 @@ pub async fn update_all_h(
             guard_interval,
             guard_window,
             rollback_on_failure,
+            compose_stacks_dir.as_deref(),
         )
         .await
         {
@@ -1234,6 +1278,7 @@ async fn check_and_apply_all(
     update_policies: &Arc<Mutex<Vec<UpdatePolicy>>>,
     terminal_failed: &TerminalFailed,
     rolled_back: &RolledBackGuard,
+    compose_stacks_dir: Option<&std::path::Path>,
 ) -> Vec<ContainerInfo> {
     // Best-effort: si la BD no está disponible se registra y el batch arranca
     // con lista vacía (no hay respuesta HTTP que degradar aquí).
@@ -1484,6 +1529,7 @@ async fn check_and_apply_all(
                             rolled_back,
                             &pending,
                             &policy,
+                            compose_stacks_dir,
                             &mut this_ok,
                             total,
                             checked,
@@ -1673,6 +1719,7 @@ pub async fn check_all_h(
     State(state_notify): State<Arc<Notify>>,
     State(terminal_failed): State<TerminalFailed>,
     State(rolled_back): State<RolledBackGuard>,
+    State(compose_stacks_dir): State<Option<PathBuf>>,
 ) -> Json<Vec<ContainerInfo>> {
     // Reset cancel flag at start
     cancel_check.store(false, Ordering::SeqCst);
@@ -1689,6 +1736,7 @@ pub async fn check_all_h(
         &update_policies,
         &terminal_failed,
         &rolled_back,
+        compose_stacks_dir.as_deref(),
     )
     .await;
     Json(containers)
@@ -1733,6 +1781,7 @@ async fn apply_single_policy(
     rolled_back: &RolledBackGuard,
     p: &PendingUpdate,
     policy: &UpdatePolicy,
+    compose_stacks_dir: Option<&std::path::Path>,
     any_success: &mut bool,
     total: u32,
     checked: u32,
@@ -1901,6 +1950,7 @@ async fn apply_single_policy(
                     guard_interval,
                     guard_window,
                     policy.rollback_on_failure,
+                    compose_stacks_dir,
                 )
                 .await
                 {
@@ -2014,6 +2064,7 @@ async fn apply_single_policy(
                     guard_interval,
                     guard_window,
                     policy.rollback_on_failure,
+                    compose_stacks_dir,
                 )
                 .await
             } else {
@@ -2229,6 +2280,7 @@ async fn apply_policies_background(
     pending: &[PendingUpdate],
     terminal_failed: &TerminalFailed,
     rolled_back: &RolledBackGuard,
+    compose_stacks_dir: Option<&std::path::Path>,
 ) {
     tracing::info!(
         "apply_policies_background: iniciando con {} pendientes: {:?}",
@@ -2262,6 +2314,7 @@ async fn apply_policies_background(
             rolled_back,
             p,
             &policy,
+            compose_stacks_dir,
             &mut any_success,
             0, // total
             0, // checked
@@ -2644,6 +2697,7 @@ mod tests {
             &rolled_back,
             &p,
             &policy,
+            None,
             &mut any_success,
             1,
             1,
@@ -3029,5 +3083,470 @@ mod tests {
             rolled_back.0.lock().await.is_empty(),
             "ningún contenedor iterado debe quedar suprimido por rollback"
         );
+    }
+
+    // ── recreate_container: fail-closed de configs inline (fake engine) ──
+
+    use std::future::Future;
+    use std::sync::Mutex as StdMutex;
+
+    use bollard::container::{CreateContainerOptions, RemoveContainerOptions};
+
+    /// Engine fake que registra la secuencia de llamadas.
+    struct FakeEngine {
+        calls: StdMutex<Vec<String>>,
+        inspect: bollard::models::ContainerInspectResponse,
+        /// Operación que debe fallar (p. ej. `Some("upload")`); `None` = todo OK.
+        fail_on: Option<&'static str>,
+    }
+
+    impl FakeEngine {
+        fn new(inspect: bollard::models::ContainerInspectResponse) -> Self {
+            Self {
+                calls: StdMutex::new(Vec::new()),
+                inspect,
+                fail_on: None,
+            }
+        }
+
+        /// Fake que falla la operación dada (`"upload"`, …).
+        fn failing_on(mut self, op: &'static str) -> Self {
+            self.fail_on = Some(op);
+            self
+        }
+
+        fn record(&self, call: String) {
+            self.calls.lock().expect("mutex").push(call);
+        }
+    }
+
+    impl RecreateEngine for FakeEngine {
+        fn stop(&self, id: &str) -> impl Future<Output = Result<(), String>> + Send {
+            self.record(format!("stop {id}"));
+            async { Ok(()) }
+        }
+
+        fn rename(&self, id: &str, name: &str) -> impl Future<Output = Result<(), String>> + Send {
+            self.record(format!("rename {id} -> {name}"));
+            async { Ok(()) }
+        }
+
+        fn inspect(
+            &self,
+            name: &str,
+        ) -> impl Future<Output = Result<bollard::models::ContainerInspectResponse, String>> + Send
+        {
+            self.record(format!("inspect {name}"));
+            let resp = self.inspect.clone();
+            async move { Ok(resp) }
+        }
+
+        fn create(
+            &self,
+            name: &str,
+            _config: Config<String>,
+        ) -> impl Future<Output = Result<(), String>> + Send {
+            self.record(format!("create {name}"));
+            async { Ok(()) }
+        }
+
+        fn start(&self, name: &str) -> impl Future<Output = Result<(), String>> + Send {
+            self.record(format!("start {name}"));
+            async { Ok(()) }
+        }
+
+        fn remove(&self, id: &str) -> impl Future<Output = Result<(), String>> + Send {
+            self.record(format!("remove {id}"));
+            async { Ok(()) }
+        }
+
+        fn upload_archive(
+            &self,
+            name: &str,
+            path: &str,
+            _tar: bytes::Bytes,
+        ) -> impl Future<Output = Result<(), String>> + Send {
+            self.record(format!("upload {name} {path}"));
+            let failing = self.fail_on == Some("upload");
+            async move {
+                if failing {
+                    Err("engine no disponible (fake)".to_string())
+                } else {
+                    Ok(())
+                }
+            }
+        }
+    }
+
+    fn compose_labels(config_files: &str) -> HashMap<String, String> {
+        HashMap::from([
+            (
+                LABEL_COMPOSE_CONFIG_FILES.to_string(),
+                config_files.to_string(),
+            ),
+            (LABEL_COMPOSE_WORKING_DIR.to_string(), "/host/vector".into()),
+            (LABEL_COMPOSE_PROJECT.to_string(), "vector".into()),
+            (LABEL_COMPOSE_SERVICE.to_string(), "vector".into()),
+        ])
+    }
+
+    fn fake_inspect(labels: HashMap<String, String>) -> bollard::models::ContainerInspectResponse {
+        bollard::models::ContainerInspectResponse {
+            id: Some("cid-old".into()),
+            config: Some(bollard::models::ContainerConfig {
+                image: Some("docker.io/library/alpine:3.23".into()),
+                labels: Some(labels),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    /// Plan falla (sin stacks_dir) ⇒ `Err` + backup restaurado + arranque del
+    /// original; el nuevo contenedor se elimina ANTES del arranque.
+    #[tokio::test]
+    async fn recreate_container_fail_closed_should_restore_backup_on_plan_error() {
+        let engine = FakeEngine::new(fake_inspect(compose_labels("/host/vector/compose.yaml")));
+
+        let result =
+            recreate_container(&engine, "vector", "cid-old", "alpine:3.23", None, None).await;
+
+        assert!(
+            result.is_err(),
+            "sin stacks_dir el plan falla ⇒ recreate_container debe devolver Err: {result:?}"
+        );
+        let calls = engine.calls.lock().expect("mutex").clone();
+        assert_eq!(calls[0], "stop cid-old");
+        let backup = calls[1]
+            .strip_prefix("rename cid-old -> ")
+            .expect("rename a backup")
+            .to_string();
+        assert!(backup.starts_with("vector-old-"));
+        assert_eq!(calls[2], format!("inspect {backup}"));
+        assert_eq!(calls[3], "create vector");
+        // Fail-closed ANTES de arrancar: remove del nuevo, restore del nombre y start.
+        assert_eq!(calls[4], "remove vector");
+        assert_eq!(calls[5], format!("rename {backup} -> vector"));
+        assert_eq!(calls[6], "start vector");
+        assert_eq!(calls.len(), 7, "no debe haber remove del backup: {calls:?}");
+        assert!(
+            !calls
+                .iter()
+                .any(|c| c.contains(&backup) && c.starts_with("start")),
+            "el backup solo se arranca tras recuperar su nombre"
+        );
+    }
+
+    /// Sin labels compose ⇒ flujo intacto (stop/rename/inspect/create/start/remove).
+    #[tokio::test]
+    async fn recreate_container_without_compose_labels_should_keep_current_flow() {
+        let engine = FakeEngine::new(fake_inspect(HashMap::new()));
+
+        let result = recreate_container(&engine, "app", "cid-old", "alpine:3.23", None, None).await;
+
+        assert!(result.is_ok(), "{result:?}");
+        let calls = engine.calls.lock().expect("mutex").clone();
+        let backup = calls[1]
+            .strip_prefix("rename cid-old -> ")
+            .expect("rename a backup")
+            .to_string();
+        assert_eq!(calls[3], "create app");
+        assert_eq!(calls[4], "start app");
+        assert_eq!(calls[5], format!("remove {backup}"));
+        assert_eq!(calls.len(), 6, "{calls:?}");
+    }
+
+    /// Spec, escenario «Error de subida al engine»: el upload del tarball
+    /// falla ⇒ fail-closed con el orden exacto `create → (upload Err) →
+    /// remove nuevo → rename backup→original → start original`, y NUNCA un
+    /// start del contenedor nuevo.
+    #[tokio::test]
+    async fn recreate_container_fail_closed_should_restore_backup_on_upload_error() {
+        let (root, labels, _target) = compose_stack_fixture();
+        let engine = FakeEngine::new(fake_inspect(labels)).failing_on("upload");
+
+        let result = recreate_container(
+            &engine,
+            "vector",
+            "cid-old",
+            "alpine:3.23",
+            None,
+            Some(root.path()),
+        )
+        .await;
+
+        assert!(result.is_err(), "upload fallido ⇒ Err: {result:?}");
+        let calls = engine.calls.lock().expect("mutex").clone();
+        let backup = calls[1]
+            .strip_prefix("rename cid-old -> ")
+            .expect("rename a backup")
+            .to_string();
+        assert_eq!(calls[0], "stop cid-old");
+        assert_eq!(calls[2], format!("inspect {backup}"));
+        assert_eq!(calls[3], "create vector");
+        // El plan es válido (stacks_dir configurado): el fallo es el upload.
+        assert_eq!(calls[4], "upload vector /");
+        // Fail-closed: remove del nuevo, restore del nombre y start del original.
+        assert_eq!(calls[5], "remove vector");
+        assert_eq!(calls[6], format!("rename {backup} -> vector"));
+        assert_eq!(calls[7], "start vector");
+        assert_eq!(calls.len(), 8, "{calls:?}");
+        assert!(
+            !calls[..5].iter().any(|c| c.starts_with("start ")),
+            "el contenedor nuevo NUNCA debe arrancarse: {calls:?}"
+        );
+    }
+
+    /// Spec, escenario «Rollback con configs inline»: `rollback_to_digest`
+    /// delega en `recreate_container`, así que el upload de materialización
+    /// ocurre ANTES del start del contenedor de rollback.
+    #[tokio::test]
+    async fn rollback_to_digest_should_upload_configs_before_start() {
+        let (root, labels, _target) = compose_stack_fixture();
+        let engine = FakeEngine::new(fake_inspect(labels));
+
+        let result =
+            rollback_to_digest(&engine, "vector", "sha256:abc123", Some(root.path())).await;
+
+        assert!(result.is_ok(), "{result:?}");
+        let calls = engine.calls.lock().expect("mutex").clone();
+        // rollback_to_digest inspecciona primero para resolver el cid.
+        assert_eq!(calls[0], "inspect vector");
+        assert_eq!(calls[1], "stop cid-old");
+        let backup = calls[2]
+            .strip_prefix("rename cid-old -> ")
+            .expect("rename a backup")
+            .to_string();
+        assert_eq!(calls[3], format!("inspect {backup}"));
+        assert_eq!(calls[4], "create vector");
+        let upload_idx = calls
+            .iter()
+            .position(|c| c.starts_with("upload vector /"))
+            .expect("debe haber upload de configs inline");
+        let start_idx = calls
+            .iter()
+            .position(|c| *c == "start vector")
+            .expect("debe arrancarse el contenedor de rollback");
+        assert!(
+            upload_idx < start_idx,
+            "la materialización (upload) debe preceder al start del rollback: {calls:?}"
+        );
+        assert_eq!(
+            calls.last().map(String::as_str),
+            Some(format!("remove {backup}").as_str()),
+            "{calls:?}"
+        );
+    }
+
+    // ── Integración con daemon (issue #222) ──────────────────
+
+    /// Limpieza forzada del contenedor de fixture aunque el test falle.
+    struct FixtureCleanup {
+        docker: bollard::Docker,
+        name: String,
+    }
+
+    impl Drop for FixtureCleanup {
+        fn drop(&mut self) {
+            let docker = self.docker.clone();
+            let name = self.name.clone();
+            // `remove_container` es async y no se puede `block_on` dentro del
+            // runtime de `#[tokio::test]`: se ejecuta en un hilo con su propio
+            // runtime. El `.await` es imprescindible: bollard es perezoso y
+            // sin él el futuro se descarta y la limpieza nunca corre.
+            let _ = std::thread::spawn(move || {
+                let rt = tokio::runtime::Runtime::new().expect("runtime de limpieza");
+                rt.block_on(async {
+                    let _ = docker
+                        .remove_container(
+                            &name,
+                            Some(RemoveContainerOptions {
+                                force: true,
+                                v: false,
+                                link: false,
+                            }),
+                        )
+                        .await;
+                });
+            })
+            .join();
+        }
+    }
+
+    async fn create_labeled_fixture(
+        docker: &Docker,
+        name: &str,
+        labels: HashMap<String, String>,
+    ) -> String {
+        crate::test_support::ensure_fixture_image(docker).await;
+        let config = Config::<String> {
+            image: Some("docker.io/library/alpine:3.23".into()),
+            cmd: Some(vec!["sleep".to_string(), "600".to_string()]),
+            labels: Some(labels),
+            ..Default::default()
+        };
+        docker
+            .create_container(
+                Some(CreateContainerOptions {
+                    name: name.to_string(),
+                    platform: None,
+                }),
+                config,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("no se pudo crear el fixture '{name}': {e}"));
+        docker
+            .inspect_container(name, None::<InspectContainerOptions>)
+            .await
+            .expect("inspect fixture")
+            .id
+            .expect("fixture id")
+    }
+
+    fn compose_stack_fixture() -> (
+        tempfile::TempDir,
+        HashMap<String, String>,
+        std::path::PathBuf,
+    ) {
+        let root = tempfile::TempDir::new().expect("tempdir");
+        let wd = root.path().join("vector");
+        std::fs::create_dir_all(&wd).expect("wd");
+        std::fs::write(
+            wd.join("compose.yaml"),
+            "configs:\n  vectorconf:\n    content: |\n      hello ${NAME}\nservices:\n  vector:\n    image: alpine\n    configs:\n      - source: vectorconf\n        target: /etc/vector/vector.yaml\n",
+        )
+        .expect("compose.yaml");
+        std::fs::write(wd.join(".env"), "NAME=world\n").expect(".env");
+        let labels = HashMap::from([
+            (
+                LABEL_COMPOSE_CONFIG_FILES.to_string(),
+                wd.join("compose.yaml").display().to_string(),
+            ),
+            (
+                LABEL_COMPOSE_WORKING_DIR.to_string(),
+                wd.display().to_string(),
+            ),
+            (LABEL_COMPOSE_PROJECT.to_string(), "vector".into()),
+            (LABEL_COMPOSE_SERVICE.to_string(), "vector".into()),
+        ]);
+        let target = std::path::PathBuf::from("/etc/vector/vector.yaml");
+        (root, labels, target)
+    }
+
+    /// Regresión #222: el contenedor recreado conserva el fichero inline con el
+    /// contenido interpolado y el modo 0400, materializado ANTES del start.
+    #[ignore = "requiere daemon de contenedores y red (pull de la imagen de fixture alpine)"]
+    #[tokio::test]
+    async fn test_integration_recreate_preserves_inline_configs() {
+        use futures::StreamExt;
+
+        let docker = crate::test_support::podman_client();
+        let (root, labels, _target) = compose_stack_fixture();
+        let name = crate::test_support::fixture_name("alloy-it-cic");
+        let cid = create_labeled_fixture(&docker, &name, labels.clone()).await;
+        let _cleanup = FixtureCleanup {
+            docker: docker.clone(),
+            name: name.clone(),
+        };
+
+        let result = recreate_container(
+            &docker,
+            &name,
+            &cid,
+            "docker.io/library/alpine:3.23",
+            None,
+            Some(root.path()),
+        )
+        .await;
+        assert!(result.is_ok(), "recreate falló: {result:?}");
+
+        // Descargar el directorio padre materializado del contenedor nuevo.
+        // (El download del dir prueba también que /etc/vector existe; podman
+        // devuelve las entradas con nombres relativos al path pedido.)
+        let stream = docker.download_from_container(
+            &name,
+            Some(bollard::container::DownloadFromContainerOptions {
+                path: "/etc/vector".to_string(),
+            }),
+        );
+        let mut tarball = Vec::new();
+        let mut stream = std::pin::pin!(stream);
+        while let Some(chunk) = stream.next().await {
+            tarball.extend_from_slice(&chunk.expect("chunk de download"));
+        }
+        let mut archive = tar::Archive::new(&tarball[..]);
+        let mut found_file = false;
+        let mut found_dir = false;
+        for entry in archive.entries().expect("tar entries") {
+            let mut entry = entry.expect("tar entry");
+            let name = entry.path().expect("path").display().to_string();
+            let normalized = name.trim_start_matches("./").trim_end_matches('/');
+            if normalized == "." || normalized.is_empty() || normalized == "vector" {
+                found_dir = true;
+                assert!(
+                    entry.header().entry_type().is_dir(),
+                    "'{name}' debe ser dir"
+                );
+            }
+            if normalized.ends_with("vector.yaml") {
+                found_file = true;
+                assert_eq!(
+                    entry.header().mode().expect("modo"),
+                    0o400,
+                    "modo por defecto 0400"
+                );
+                let mut content = Vec::new();
+                std::io::Read::read_to_end(&mut entry, &mut content).expect("leer contenido");
+                assert_eq!(content, b"hello world\n", "contenido interpolado");
+            }
+        }
+        assert!(
+            found_dir,
+            "el dir padre /etc/vector no existe en el contenedor"
+        );
+        assert!(found_file, "falta vector.yaml tras la recreación");
+    }
+
+    /// Fail-closed con daemon: sin stacks_dir la recreación aborta, el
+    /// contenedor original recupera su nombre y sigue corriendo.
+    #[ignore = "requiere daemon de contenedores y red (pull de la imagen de fixture alpine)"]
+    #[tokio::test]
+    async fn test_integration_recreate_fail_closed_without_stacks_dir() {
+        let docker = crate::test_support::podman_client();
+        let (root, labels, _target) = compose_stack_fixture();
+        let name = crate::test_support::fixture_name("alloy-it-cic-fc");
+        let cid = create_labeled_fixture(&docker, &name, labels.clone()).await;
+        let _cleanup = FixtureCleanup {
+            docker: docker.clone(),
+            name: name.clone(),
+        };
+
+        let result = recreate_container(
+            &docker,
+            &name,
+            &cid,
+            "docker.io/library/alpine:3.23",
+            None,
+            // El tempdir existe pero NO se pasa: simula ALLOY_COMPOSE_STACKS_DIR sin configurar.
+            None,
+        )
+        .await;
+        assert!(result.is_err(), "debe fallar fail-closed: {result:?}");
+
+        let inspect = docker
+            .inspect_container(&name, None::<InspectContainerOptions>)
+            .await
+            .expect("el original debe existir con su nombre original");
+        assert_eq!(
+            inspect.id.as_deref(),
+            Some(cid.as_str()),
+            "el original debe haber recuperado su nombre"
+        );
+        assert_eq!(
+            inspect.state.as_ref().and_then(|st| st.running),
+            Some(true),
+            "el original debe seguir corriendo"
+        );
+        let _ = root;
     }
 }

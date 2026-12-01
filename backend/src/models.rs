@@ -617,6 +617,10 @@ pub const ALL_CONTAINERS: &str = "*";
 
 pub const LABEL_COMPOSE_PROJECT: &str = "com.docker.compose.project";
 pub const LABEL_COMPOSE_SERVICE: &str = "com.docker.compose.service";
+/// Label con la lista (separada por comas) de ficheros compose del proyecto.
+pub const LABEL_COMPOSE_CONFIG_FILES: &str = "com.docker.compose.project.config_files";
+/// Label con el `working_dir` host del proyecto compose.
+pub const LABEL_COMPOSE_WORKING_DIR: &str = "com.docker.compose.project.working_dir";
 
 pub fn strip_name(name: &str) -> String {
     name.trim_start_matches('/').to_string()
