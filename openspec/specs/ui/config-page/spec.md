@@ -52,29 +52,42 @@ El estado compartido de la página (`saving`, `testing`, `error`, `success`, `ac
 
 ### Requirement: Comportamiento observable preservado
 
-El refactor MUST NOT alterar ningún comportamiento observable de la página.
-
-#### Scenario: Suite existente intacta
-
-- **Given** `frontend/src/components/ConfigPage.test.tsx` **sin modificar**
-- **When** se ejecuta la suite tras el refactor
-- **Then** pasa al 100% en verde
+Salvo la reorganización de Notificaciones y Actualizaciones en pestañas verticales, el resto de la página ConfigPage MUST NOT alterar su comportamiento observable. Las peticiones HTTP, conversiones y guardados MUST usar los mismos endpoints y métodos que antes (`PUT /api/config`, `PUT /api/update-check/config`, `PUT /api/update-policies/default`, `GET /api/config`, `GET /api/update-check/config`, `GET /api/update-check/defaults`, `GET /api/update-policies/default`, `POST /api/notifications/test`, `GET /api/admin/export`, `POST /api/admin/import`), y `check_interval_ms` MUST seguir convirtiéndose de ms a segundos al leer y de segundos a ms al guardar.
 
 #### Scenario: Endpoints y conversiones invariantes
 
-- **Given** el guardado de cada dominio
-- **When** se inspecciona la petición HTTP emitida
-- **Then** usa el mismo endpoint y método que antes (`PUT /api/config`, `PUT /api/update-check/config`, `PUT /api/update-policies/default`, `GET /api/update-check/config`, `GET /api/update-check/defaults`, `GET /api/update-policies/default`, `POST /api/notifications/test`, `GET /api/admin/export`, `POST /api/admin/import`)
-- **And** `check_interval_ms` se convierte de ms a segundos al leer y de segundos a ms al guardar, igual que antes
+- **GIVEN** el guardado de cada dominio
+- **WHEN** se inspecciona la petición HTTP emitida
+- **THEN** usa el mismo endpoint y método que antes
+- **AND** `check_interval_ms` se convierte igual que antes
 
-#### Scenario: Contratos accesibles preservados
+#### Scenario: Suite actualizada en verde
 
-- **Given** cada Card renderizada
-- **When** se localiza por su título visible (helper `getCard` de los tests)
-- **Then** el título, los `aria-label` y los placeholders no han cambiado
+- **GIVEN** `frontend/src/components/ConfigPage.test.tsx` actualizado a la nueva estructura de pestañas
+- **WHEN** se ejecuta la suite
+- **THEN** pasa al 100% en verde
 
-#### Scenario: Typecheck y lint limpios
+### Requirement: Notificaciones y Actualizaciones SHALL usar pestañas verticales
 
-- **Given** el refactor aplicado
-- **When** se ejecutan `tsc -b`, `lint` y `build` en `frontend/`
-- **Then** terminan sin errores ni warnings nuevos
+La sección Notificaciones MUST presentar Telegram, Matrix y Valet como pestañas verticales (`Tabs tabPosition="left"`), y la sección Actualizaciones MUST presentar Revisión y Política como pestañas verticales. Los títulos, `aria-label` y placeholders de cada Card MUST permanecer sin cambios; cada Card MUST ser accesible desde su pestaña.
+
+#### Scenario: Pestañas verticales en Notificaciones
+
+- **GIVEN** el usuario en Config → Notificaciones
+- **WHEN** se renderiza la sección
+- **THEN** las pestañas Telegram, Matrix y Valet aparecen en disposición vertical (a la izquierda)
+- **AND** la pestaña activa por defecto es Telegram
+
+#### Scenario: Pestañas verticales en Actualizaciones
+
+- **GIVEN** el usuario en Config → Actualizaciones
+- **WHEN** se renderiza la sección
+- **THEN** las pestañas Revisión y Política aparecen en disposición vertical (a la izquierda)
+- **AND** la pestaña activa por defecto es Revisión
+
+#### Scenario: Cambio entre pestañas internas
+
+- **GIVEN** la sección Notificaciones abierta en Telegram
+- **WHEN** el usuario pulsa la pestaña Matrix
+- **THEN** se muestra el contenido de MatrixCard
+- **AND** TelegramCard deja de estar visible
