@@ -1,4 +1,13 @@
 # Changelog
+## [0.33.0] - 2026-12-02
+
+### Documentation
+
+- *(sdd)* Archivar change compose-inline-configs + PLAN-035 → ARCHIVED (#222)
+
+### Features
+
+- Prepare co1 stack deployment and plan #222 follow-ups (PLAN-036)
 ## [0.32.0] - 2026-12-02
 
 ### Documentation
@@ -10,6 +19,10 @@
 ### Features
 
 - *(updates)* Recreate compose-aware que preserva los configs inline de compose (#222)
+
+### Miscellaneous Tasks
+
+- Release v0.32.0
 
 ### Testing
 
