@@ -1,0 +1,49 @@
+# PLAN-036 — Implementation Plan
+
+## Goals
+- Deploy the alloy stack on co1 repository infrastructure with a read‑only mount at `/home/lorenzo/docker/dockge/stacks:/stacks:ro` and environment variable `ALLOY_COMPOSE_STACKS_DIR=/stacks` so that vector/quantum/matrix/hookbridge updates succeed.
+- Ensure the deployment does not break existing functionality and that the stack can be installed via `qctl install --stacks-root ~/.config/containers/available`.
+- Verify the environment variable is correctly propagated and that `recreate_container` works end‑to‑end with inline compose configs.
+- Prepare release steps (version bump, tag) and close issue #222 after release.
+- Implement the four follow‑up items (default_rollback_on_failure, FailedStopped semantics, docker logs observability, config preservation marker) via separate change proposals.
+
+## Architectural Map
+- The alloy stack provides a `PUT /containers/{id}/archive` endpoint; `recreate_container` reads compose‑inline configs from labels, interpolates `${VAR}` using the stack’s `.env`, and archives the container tarball.
+- Stack definition lives in `/home/lorenzo/docker/dockge/stacks/alloy.yml` (read‑only mount).
+- The environment variable is set in the container’s environment section, pointing to the mounted directory.
+- Deployment adds the stack to the co1 repo’s stack directory and makes it discoverable by `qctl`.
+- No source code changes are required; only stack configuration and environment are modified.
+
+## Technical Tasks
+
+### TDD
+- Run existing test suites (`cargo test` for Rust, `pnpm test` for React) to confirm green status after stack addition. No new tests required.
+
+### Audit
+- Execute `@rust-reviewer` on the stack YAML and related config files to verify syntax, permissions, and absence of secret exposure.
+- Execute `@react-reviewer` on any UI changes that might be affected by the new environment variable.
+
+### Deployment
+1. Ensure `/home/lorenzo/docker/dockge/stacks` directory exists and is owned by the runner user.
+2. Create/modify `alloy.yml` in that directory with:
+   - A read‑only volume mount `source: /home/lorenzo/docker/dockge/stacks` `target: /stacks` `readonly: true`.
+   - An environment variable `ALLOY_COMPOSE_STACKS_DIR=/stacks`.
+3. Run `qctl install --stacks-root ~/.config/containers/available` to make the stack available.
+4. Verify installation with `qctl status --stacks ~/.config/containers/available/alloy`.
+
+### Release
+1. Merge `develop` into `main` (if not already) and trigger the release workflow.
+2. Bump version in `Cargo.toml` (and `package.json` if applicable), create a Git tag, and push.
+3. Run CI release pipeline to publish the new version.
+
+### Follow‑ups (each requires its own change proposal)
+- Add `default_rollback_on_failure=true` configuration flag.
+- Implement `FailedStopped` update semantics.
+- Add observability of container updates in `docker logs` (structured logging, tagging).
+- Add “configs preserved” marker in documentation and code comments.
+
+## Deliverables
+- Updated stack definition file `alloy.yml` with correct mount and env var.
+- Documentation update in `docs/compose-inline-configs.md` describing the new env var and stack deployment steps.
+- Verification checklist: `just check`, `cargo test`, `qctl install`, manual test of `recreate_container` with inline configs.
+- Release notes and closure of issue #222.
