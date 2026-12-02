@@ -18,9 +18,11 @@ services:
       # FQDN se usa para los labels de Traefik; OIDC_* llegan por env_file (.env).
       FQDN: ${FQDN}
       PORT: "3066"
+      ALLOY_COMPOSE_STACKS_DIR: "/stacks"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - alloy-data:/app/data
+      - /home/lorenzo/docker/dockge/stacks:/stacks:ro
     # GID del socket de Docker en el host (999 en co1) para el usuario no privilegiado `app`.
     group_add:
       - "999"
