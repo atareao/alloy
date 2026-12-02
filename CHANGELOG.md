@@ -1,5 +1,20 @@
 # Changelog
-## [0.31.0] - 2026-11-23
+## [0.32.0] - 2026-12-02
+
+### Documentation
+
+- *(sdd)* Consolidar delta ui/config-page y archivar change + PLAN-034 (#221)
+- *(compose-inline-configs)* Proposal SDD + PLAN-035 para issue #222
+- *(compose-inline-configs)* Documentación, limitaciones y tasks del change (#222)
+
+### Features
+
+- *(updates)* Recreate compose-aware que preserva los configs inline de compose (#222)
+
+### Testing
+
+- *(compose-inline-configs)* Verificación final PLAN-035 en verde (#222)
+## [0.31.1] - 2026-11-23
 
 ### Documentation
 
@@ -9,6 +24,10 @@
 
 - *(updates)* Retención configurable de update_history
 - *(ux)* Dashboard sin paginación, historial pageSize 10, config tabs verticales
+
+### Miscellaneous Tasks
+
+- Release v0.31.1
 
 ### Other
 
