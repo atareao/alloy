@@ -18,6 +18,7 @@ services:
       # FQDN se usa para los labels de Traefik; OIDC_* llegan por env_file (.env).
       FQDN: ${FQDN}
       PORT: "3066"
+      DEFAULT_ROLLBACK_ON_FAILURE: "true"
       ALLOY_COMPOSE_STACKS_DIR: "/stacks"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
