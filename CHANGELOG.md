@@ -1,4 +1,9 @@
 # Changelog
+## [0.33.1] - 2026-12-02
+
+### Miscellaneous Tasks
+
+- Add DEFAULT_ROLLBACK_ON_FAILURE env var to co1 stack definition per PLAN-036 follow-up
 ## [0.33.0] - 2026-12-02
 
 ### Documentation
@@ -8,6 +13,10 @@
 ### Features
 
 - Prepare co1 stack deployment and plan #222 follow-ups (PLAN-036)
+
+### Miscellaneous Tasks
+
+- Release v0.33.0
 ## [0.32.0] - 2026-12-02
 
 ### Documentation
