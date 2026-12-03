@@ -1,7 +1,7 @@
 # PLAN-036 — Implementation Plan
 
 ## Goals
-- Deploy the alloy stack on co1 repository infrastructure with a read‑only mount at `/home/lorenzo/docker/dockge/stacks:/stacks:ro` and environment variable `ALLOY_COMPOSE_STACKS_DIR=/stacks` so that vector/quantum/matrix/hookbridge updates succeed.
+- Deploy the alloy stack on co1 repository infrastructure with a read-only mount at `/home/lorenzo/docker/dockge/stacks:/stacks:ro` and environment variable `ALLOY_COMPOSE_STACKS_DIR=/stacks` so that vector/quantum/matrix/hookbridge updates succeed.
 - Ensure the deployment does not break existing functionality and that the stack can be installed via `qctl install --stacks-root ~/.config/containers/available`.
 - Verify the environment variable is correctly propagated and that `recreate_container` works end‑to‑end with inline compose configs.
 - Prepare release steps (version bump, tag) and close issue #222 after release.
@@ -37,13 +37,14 @@
 3. Run CI release pipeline to publish the new version.
 
 ### Follow‑ups (each requires its own change proposal)
-- Add `default_rollback_on_failure=true` configuration flag.
-- Implement `FailedStopped` update semantics.
-- Add observability of container updates in `docker logs` (structured logging, tagging).
-- Add “configs preserved” marker in documentation and code comments.
+- [ ] **Follow‑up #1 — `default_rollback_on_failure` config flag**: SDD proposal created (`openspec/changes/default-rollback-on-failure/`), awaiting user approval. When approved: TDD RED→GREEN→REFACTOR → archive.
+- [ ] **Follow‑up #2 — `FailedStopped` semantics**: requires its own change proposal.
+- [ ] **Follow‑up #3 — observability in `docker logs`**: requires its own change proposal.
+- [ ] **Follow‑up #4 — "configs preserved" marker**: requires its own change proposal.
 
 ## Deliverables
 - Updated stack definition file `alloy.yml` with correct mount and env var.
 - Documentation update in `docs/compose-inline-configs.md` describing the new env var and stack deployment steps.
 - Verification checklist: `just check`, `cargo test`, `qctl install`, manual test of `recreate_container` with inline configs.
 - Release notes and closure of issue #222.
+

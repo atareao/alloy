@@ -59,10 +59,34 @@ pub async fn fetch_containers(
     allowed: &Option<Vec<String>>,
     db_pool: &DbPool,
 ) -> Result<Vec<ContainerInfo>, AppError> {
+    fetch_containers_opts(docker, allowed, db_pool, true).await
+}
+
+/// Como [`fetch_containers`] pero sin pedir `size: true` al daemon.
+///
+/// `size: true` obliga al daemon a calcular el tamaño de la capa de escritura
+/// de cada contenedor, una operación cara que puede tardar segundos y, como
+/// en Issue #225, colgar la llamada antes de que el chequeo emita progreso.
+/// El path de `check` no necesita `size_mb`, así que usa esta variante y
+/// `size_mb` queda en `0.0` hasta el refresco final (que sí pide tamaño).
+pub async fn fetch_containers_without_size(
+    docker: &Docker,
+    allowed: &Option<Vec<String>>,
+    db_pool: &DbPool,
+) -> Result<Vec<ContainerInfo>, AppError> {
+    fetch_containers_opts(docker, allowed, db_pool, false).await
+}
+
+async fn fetch_containers_opts(
+    docker: &Docker,
+    allowed: &Option<Vec<String>>,
+    db_pool: &DbPool,
+    with_size: bool,
+) -> Result<Vec<ContainerInfo>, AppError> {
     let containers = docker
         .list_containers(Some(ListContainersOptions::<String> {
             all: true,
-            size: true,
+            size: with_size,
             ..Default::default()
         }))
         .await

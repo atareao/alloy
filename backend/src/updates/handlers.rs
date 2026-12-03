@@ -17,7 +17,8 @@ use std::sync::Arc;
 use tokio::sync::{broadcast, Mutex, Notify};
 
 use crate::containers::{
-    fetch_containers, find_container_by_name, pull_image, stop_container, verify_stable_running,
+    fetch_containers, fetch_containers_without_size, find_container_by_name, pull_image,
+    stop_container, verify_stable_running,
 };
 use crate::db;
 use crate::db::DbPool;
@@ -33,6 +34,16 @@ use crate::updates::health_guard::{
     rollback_reference, GuardAction, GuardOutcome, VerifyResult,
 };
 use bollard::models::ImagePruneResponse;
+
+/// Upper bound for the Docker list/enrich calls at the start of
+/// `check_and_apply_all`.
+///
+/// `Docker::list_containers` (especially with `size: true`) can stall for a
+/// long time; without a bound the batch never reaches its first
+/// `update-progress` emit and the UI stays at "0 / 0 — Verificando…"
+/// (Issue #225). Best-effort: on timeout we log and continue with an empty
+/// list, mirroring the existing `.unwrap_or_else` degradation.
+const CONTAINER_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// Cache progress for the long-polling state endpoint.
 /// Updates the BatchProgress struct and notifies waiting handlers.
@@ -76,6 +87,30 @@ async fn update_progress(
         errors,
         ..Default::default()
     });
+}
+
+/// Emits the initial `update-progress` event with `checked == 0` as soon as
+/// the batch total is known (Issue #225, MAJOR 3).
+///
+/// Extracted from `check_and_apply_all` so the "emit before processing"
+/// contract can be unit-tested without a Docker daemon.
+async fn emit_initial_progress(
+    progress_cache: &Arc<Mutex<BatchProgress>>,
+    state_notify: &Arc<Notify>,
+    progress_tx: &broadcast::Sender<UpdateProgress>,
+    total: u32,
+) {
+    update_progress(
+        progress_cache,
+        state_notify,
+        progress_tx,
+        total,
+        0,
+        0,
+        0,
+        String::new(),
+    )
+    .await;
 }
 
 /// Image reference written to `Config.Image` when recreating a container.
@@ -1282,19 +1317,46 @@ async fn check_and_apply_all(
 ) -> Vec<ContainerInfo> {
     // Best-effort: si la BD no está disponible se registra y el batch arranca
     // con lista vacía (no hay respuesta HTTP que degradar aquí).
-    let mut containers = fetch_containers(docker, &None, db_pool)
-        .await
-        .unwrap_or_else(|e| {
+    // Se usa `fetch_containers_without_size` (sin `size: true`) y se acota con
+    // timeout para que un daemon lento no bloquee el batch antes del primer
+    // evento de progreso (Issue #225).
+    let mut containers = match tokio::time::timeout(
+        CONTAINER_FETCH_TIMEOUT,
+        fetch_containers_without_size(docker, &None, db_pool),
+    )
+    .await
+    {
+        Ok(Ok(containers)) => containers,
+        Ok(Err(e)) => {
             tracing::warn!("check_and_apply_all: fetch_containers falló: {e}");
             Vec::new()
-        });
-    let raw_containers = docker
-        .list_containers(Some(ListContainersOptions::<String> {
+        }
+        Err(_) => {
+            tracing::warn!(
+                "check_and_apply_all: fetch_containers superó {:?}, continuando sin lista",
+                CONTAINER_FETCH_TIMEOUT
+            );
+            Vec::new()
+        }
+    };
+    let raw_containers = match tokio::time::timeout(
+        CONTAINER_FETCH_TIMEOUT,
+        docker.list_containers(Some(ListContainersOptions::<String> {
             all: true,
             ..Default::default()
-        }))
-        .await
-        .unwrap_or_default();
+        })),
+    )
+    .await
+    {
+        Ok(containers) => containers.unwrap_or_default(),
+        Err(_) => {
+            tracing::warn!(
+                "check_and_apply_all: list_containers superó {:?}, continuando sin raw list",
+                CONTAINER_FETCH_TIMEOUT
+            );
+            Vec::new()
+        }
+    };
     tracing::info!(
         "check_and_apply_all: verificando {} contenedores",
         containers.len()
@@ -1361,6 +1423,10 @@ async fn check_and_apply_all(
 
     let mut any_success = false;
     let total = containers.len() as u32;
+    // Emit `0/N` as soon as the total is known, BEFORE processing any
+    // container, so the UI never sits at "0 / 0 — Verificando…" and a later
+    // stall is attributable to a specific phase (Issue #225, MAJOR 3).
+    emit_initial_progress(progress_cache, state_notify, progress_tx, total).await;
     let mut checked = 0u32;
     let mut updated = 0u32;
     let mut updatable = 0u32;
@@ -1662,16 +1728,41 @@ async fn check_and_apply_all(
         ),
     }
 
-    // Send StateEvent if any success
-    if any_success {
-        tracing::info!("check_and_apply_all: enviando StateEvent para refrescar frontend");
-        let containers = fetch_containers(docker, &None, db_pool)
-            .await
-            .unwrap_or_else(|e| {
+    // Refresco final con tamaños: el path de check lista sin `size: true` para
+    // arrancar el progreso de inmediato, así que recargamos una vez (acotado)
+    // para que la respuesta HTTP y el StateEvent lleven `size_mb` reales.
+    // Best-effort: si falla o excede el timeout caemos a la lista ya en mano.
+    let refreshed = if containers.is_empty() {
+        Vec::new()
+    } else {
+        match tokio::time::timeout(
+            CONTAINER_FETCH_TIMEOUT,
+            fetch_containers(docker, &None, db_pool),
+        )
+        .await
+        {
+            Ok(Ok(list)) => list,
+            Ok(Err(e)) => {
                 tracing::warn!("check_and_apply_all: fetch_containers (refresh) falló: {e}");
                 Vec::new()
-            });
-        let _ = tx.send(StateEvent { containers });
+            }
+            Err(_) => {
+                tracing::warn!(
+                    "check_and_apply_all: fetch_containers (refresh) superó {:?}",
+                    CONTAINER_FETCH_TIMEOUT
+                );
+                Vec::new()
+            }
+        }
+    };
+
+    // Send StateEvent if any success (only with a fresh list: never push an
+    // empty list to the frontend on a failed refresh).
+    if any_success && !refreshed.is_empty() {
+        tracing::info!("check_and_apply_all: enviando StateEvent para refrescar frontend");
+        let _ = tx.send(StateEvent {
+            containers: refreshed.clone(),
+        });
     }
 
     tracing::info!(
@@ -1702,7 +1793,11 @@ async fn check_and_apply_all(
     // returns default (idle) progress rather than stale batch data.
     reset_progress_cache(progress_cache, state_notify, progress_tx).await;
 
-    containers
+    if refreshed.is_empty() {
+        containers
+    } else {
+        refreshed
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2750,6 +2845,32 @@ mod tests {
         assert_eq!(evt.errors, 0);
         assert_eq!(evt.container, "nginx");
         assert!(!evt.done, "in-flight progress is not the end of a batch");
+    }
+
+    /// Issue #225 (MAJOR 3): el primer evento `update-progress` debe salir con
+    /// `checked == 0` y el `total` real ANTES de procesar ningún contenedor.
+    /// Se ejercita el helper extraído para cubrir el contrato sin daemon.
+    #[tokio::test]
+    async fn test_initial_progress_emits_zero_checked_before_processing() {
+        let progress_cache: Arc<Mutex<BatchProgress>> =
+            Arc::new(Mutex::new(BatchProgress::default()));
+        let state_notify = Arc::new(Notify::new());
+        let (progress_tx, mut rx) = broadcast::channel::<UpdateProgress>(8);
+
+        emit_initial_progress(&progress_cache, &state_notify, &progress_tx, 7).await;
+
+        let evt = rx
+            .try_recv()
+            .expect("debe emitirse un update-progress inicial");
+        assert_eq!(evt.total, 7, "el evento inicial debe llevar el total real");
+        assert_eq!(evt.checked, 0, "aún no se ha procesado ningún contenedor");
+        assert_eq!(evt.updated, 0);
+        assert_eq!(evt.errors, 0);
+        assert!(!evt.done, "el evento inicial no cierra el batch");
+        assert!(
+            rx.try_recv().is_err(),
+            "el evento inicial debe ser el único antes del bucle"
+        );
     }
 
     /// `reset_progress_cache` NO debe señalar fin de batch con ceros; el fin
