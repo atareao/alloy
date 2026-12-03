@@ -1,9 +1,15 @@
 # Changelog
+## [0.33.2] - 2026-12-03
+
+### Bug Fixes
+
+- *(updates)* Evitar cuelgue de check con progreso inicial y timeouts (#225) (#226)
 ## [0.33.1] - 2026-12-02
 
 ### Miscellaneous Tasks
 
 - Add DEFAULT_ROLLBACK_ON_FAILURE env var to co1 stack definition per PLAN-036 follow-up
+- Release v0.33.1
 ## [0.33.0] - 2026-12-02
 
 ### Documentation
