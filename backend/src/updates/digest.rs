@@ -2,13 +2,36 @@ use crate::state::http_client;
 use bollard::Docker;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
+
+/// Global deadline for resolving a remote digest.
+///
+/// Covers the *whole* resolution, including waiting for a semaphore permit
+/// (Issue #225). Shared with tests so they stay in sync with the impl.
+const DIGEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Error message surfaced when [`DIGEST_TIMEOUT`] is exceeded.
+const DIGEST_TIMEOUT_MSG: &str = "timeout 30s exceeded";
+
+/// Maximum number of concurrent registry manifest fetches.
+///
+/// A single `check_and_apply_all` batch is sequential (one container at a
+/// time), so this is not intra-batch parallelism. The ceiling bounds the
+/// total in-flight registry requests across *overlapping* triggers: a batch
+/// `check` can run while a manual single-container check, an `apply`, or the
+/// background scheduler/stacks probes resolve their own digests. 8 keeps that
+/// overlap from piling up waiters and exhausting [`DIGEST_TIMEOUT`].
+const DIGEST_SEMAPHORE_LIMIT: usize = 8;
+
+/// Issue #225 requires at least 8 concurrent registry fetches; enforce it at
+/// compile time so lowering the constant cannot silently regress.
+const _: () = assert!(DIGEST_SEMAPHORE_LIMIT >= 8);
 
 /// Semaphore to limit concurrent registry manifest fetches to prevent 429 rate limiting.
 fn digest_semaphore() -> &'static Semaphore {
     static SEMAPHORE: OnceLock<Semaphore> = OnceLock::new();
-    SEMAPHORE.get_or_init(|| Semaphore::new(4))
+    SEMAPHORE.get_or_init(|| Semaphore::new(DIGEST_SEMAPHORE_LIMIT))
 }
 
 struct CachedToken {
@@ -255,6 +278,22 @@ fn classify_digest_outcome(
 /// Resolve the remote digest of `image_full` while recording exactly one
 /// outcome per invocation (`INFO` success, `WARN` degraded, `ERROR` failure).
 async fn check_remote_digest_impl(
+    image_full: &str,
+    docker: Option<&Docker>,
+) -> Result<RemoteDigest, String> {
+    // Global 30s deadline covering the whole resolution, *including* waiting
+    // for the semaphore permit (Issue #225). Without it a saturated semaphore
+    // or a hung registry blocks the caller forever.
+    tokio::time::timeout(
+        DIGEST_TIMEOUT,
+        check_remote_digest_inner(image_full, docker),
+    )
+    .await
+    .map_err(|_| DIGEST_TIMEOUT_MSG.to_string())?
+}
+
+/// Inner body of [`check_remote_digest_impl`], bounded by the caller's timeout.
+async fn check_remote_digest_inner(
     image_full: &str,
     docker: Option<&Docker>,
 ) -> Result<RemoteDigest, String> {
@@ -561,6 +600,27 @@ fn parse_realm(auth_header: &str) -> Option<String> {
     None
 }
 
+/// Maximum number of retries for transient token-endpoint failures (Issue #225).
+///
+/// Kept at 3 so the backoff budget (2 + 4 + 8 = 14s) fits inside
+/// [`DIGEST_TIMEOUT`] (30s). A larger budget would make the later retries
+/// dead code and surface persistent 429s as a misleading "timeout".
+const TOKEN_MAX_RETRIES: u32 = 3;
+
+/// Exponential backoff (2, 4, 8s for the 3 retries) with small jitter for
+/// token retries. Fits within [`DIGEST_TIMEOUT`].
+fn token_retry_delay(attempt: u32) -> Duration {
+    let base_ms = 2_000u64 << attempt.min(5);
+    let jitter_ms = {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| u64::from(d.subsec_nanos()) % 500)
+            .unwrap_or(0)
+    };
+    Duration::from_millis(base_ms + jitter_ms)
+}
+
 /// Obtiene un token Bearer del registry para el scope `repository:{repo}:pull`.
 /// Comprueba el status HTTP antes de parsear el JSON y devuelve un preview
 /// del body (truncado a 300 caracteres) en el mensaje de error.
@@ -579,7 +639,7 @@ async fn fetch_token(
     // Check cache first — tokens are valid for 5 minutes
     let cache_key = format!("{}:{}", token_url, repo);
     {
-        let cache = token_cache().lock().unwrap();
+        let cache = token_cache().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(cached) = cache.get(&cache_key) {
             if cached.fetched_at.elapsed() < std::time::Duration::from_secs(300) {
                 tracing::debug!("fetch_token [{}:{}]: usando token cacheado", repo, tag);
@@ -587,15 +647,67 @@ async fn fetch_token(
             }
         }
     }
-    let token_resp = client.get(token_url).send().await.map_err(|e| {
-        tracing::warn!(
-            "fetch_token [{}:{}]: token request failed: {}",
-            repo,
-            tag,
-            e
-        );
-        format!("token request failed: {}", e)
-    })?;
+    // Retry transient failures (send errors and HTTP 429) with exponential
+    // backoff + jitter (Issue #225). Non-429 HTTP errors fail fast.
+    let mut attempt: u32 = 0;
+    let token_resp = loop {
+        match client.get(token_url).send().await {
+            Ok(resp) if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS => {
+                if attempt >= TOKEN_MAX_RETRIES {
+                    let status = resp.status();
+                    let preview: String = resp
+                        .text()
+                        .await
+                        .unwrap_or_default()
+                        .chars()
+                        .take(300)
+                        .collect();
+                    let msg = format!(
+                        "token status: {} preview: {} (tras {} reintentos)",
+                        status, preview, attempt
+                    );
+                    tracing::warn!("fetch_token [{}:{}]: {}", repo, tag, msg);
+                    return Err(msg);
+                }
+                let delay = token_retry_delay(attempt);
+                tracing::warn!(
+                    "fetch_token [{}:{}]: HTTP 429, reintentando en {:?} (intento {}/{})",
+                    repo,
+                    tag,
+                    delay,
+                    attempt + 1,
+                    TOKEN_MAX_RETRIES
+                );
+                tokio::time::sleep(delay).await;
+                attempt += 1;
+            }
+            Ok(resp) => break resp,
+            Err(e) => {
+                if attempt >= TOKEN_MAX_RETRIES {
+                    tracing::warn!(
+                        "fetch_token [{}:{}]: token request failed tras {} reintentos: {}",
+                        repo,
+                        tag,
+                        attempt,
+                        e
+                    );
+                    return Err(format!("token request failed: {}", e));
+                }
+                let delay = token_retry_delay(attempt);
+                tracing::warn!(
+                    "fetch_token [{}:{}]: token request failed ({}), reintentando en {:?} (intento {}/{})",
+                    repo,
+                    tag,
+                    e,
+                    delay,
+                    attempt + 1,
+                    TOKEN_MAX_RETRIES
+                );
+                tokio::time::sleep(delay).await;
+                attempt += 1;
+            }
+        }
+    };
     if !token_resp.status().is_success() {
         let status = token_resp.status();
         let preview: String = token_resp
@@ -619,7 +731,7 @@ async fn fetch_token(
         .ok_or_else(|| "no token".to_string())?;
     // Store in cache
     {
-        let mut cache = token_cache().lock().unwrap();
+        let mut cache = token_cache().lock().unwrap_or_else(|e| e.into_inner());
         cache.insert(
             cache_key,
             CachedToken {
@@ -1254,6 +1366,197 @@ mod tests {
                 assert_eq!(manifest_digest, "sha256:abcd")
             }
             _ => panic!("expected degraded"),
+        }
+    }
+
+    // ── Issue #225 (RED): semáforo, reintentos y timeout global ──────────
+    //
+    // Estas pruebas describen el comportamiento esperado tras el fix de
+    // Issue #225 (`check` se cuelga en "0 / 0 — 🔍 Verificando..."). Con el
+    // código actual DEBEN fallar (fase RED del ciclo TDD).
+    //
+    // Las pruebas que manipulan el semáforo global (`digest_semaphore`) se
+    // serializan con este candado para que no interfieran entre sí cuando
+    // `cargo test` las ejecuta en paralelo.
+
+    /// Candado que serializa las pruebas que ocupan/observan el semáforo
+    /// global de digests. Sin él, dos pruebas podrían agotar los permisos a la
+    /// vez y bloquearse mutuamente.
+    fn sem_test_lock() -> &'static tokio::sync::Mutex<()> {
+        static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+    }
+
+    /// S3: el semáforo de digests debe dimensionarse con
+    /// [`DIGEST_SEMAPHORE_LIMIT`] y permitir al menos 8 peticiones concurrentes
+    /// (antes 4), de modo que los triggers solapados (batch + chequeo manual +
+    /// scheduler) no agoten el deadline.
+    ///
+    /// Verifica que todos los permisos están disponibles en reposo y que el
+    /// límite configurado cumple el mínimo de 8. No hace falta adquirirlos en
+    /// bucle: `Semaphore::new(DIGEST_SEMAPHORE_LIMIT)` ya fija el total.
+    #[tokio::test]
+    async fn test_digest_semaphore_limit_matches_constant() {
+        let _guard = sem_test_lock().lock().await;
+        let sem = digest_semaphore();
+
+        assert_eq!(
+            sem.available_permits(),
+            DIGEST_SEMAPHORE_LIMIT,
+            "en reposo todos los permisos del semáforo deben estar disponibles"
+        );
+    }
+
+    /// S4: `fetch_token` debe reintentar con backoff exponencial + jitter
+    /// ante HTTP 429 y acabar devolviendo el token.
+    ///
+    /// RED: hoy no hay reintentos; el primer 429 devuelve `Err` de inmediato.
+    #[tokio::test]
+    async fn test_fetch_token_retry_on_429() {
+        use axum::{http::StatusCode, routing::get, Router};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        // Mock: dos respuestas 429 seguidas y luego 200 con un token.
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_handler = hits.clone();
+        let app = Router::new().route(
+            "/token",
+            get(move || {
+                let hits = hits_handler.clone();
+                async move {
+                    let n = hits.fetch_add(1, Ordering::SeqCst);
+                    if n < 2 {
+                        (StatusCode::TOO_MANY_REQUESTS, "rate limited")
+                    } else {
+                        (StatusCode::OK, r#"{"token":"retried-token"}"#)
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock token server");
+        let addr = listener.local_addr().expect("mock server addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::new();
+        let token_url = format!(
+            "http://{}/token?service=test&scope=repository:test:pull",
+            addr
+        );
+        // Clave de caché única (el puerto aleatorio ya basta, pero el repo
+        // lo hace explícito) para no chocar con tokens cacheados.
+        let repo = format!("issue225-retry-{}", std::process::id());
+
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(90),
+            fetch_token(&client, &token_url, &repo, "latest"),
+        )
+        .await;
+
+        server.abort();
+
+        let token = outcome
+            .expect("fetch_token superó 90s sin reintentar (¿backoff demasiado largo?)")
+            .expect("fetch_token debe reintentar ante 429 y acabar obteniendo el token");
+        assert_eq!(token, "retried-token");
+        assert!(
+            hits.load(Ordering::SeqCst) >= 3,
+            "debe haber reintentado al menos dos veces (429, 429, 200)"
+        );
+    }
+
+    /// S5: `check_remote_digest_impl` debe abortar con `Err("timeout 30s
+    /// exceeded")` cuando la resolución remota se queda colgada, en lugar de
+    /// bloquearse indefinidamente.
+    ///
+    /// Simulamos un registry colgado ocupando todos los permisos del
+    /// semáforo: `resolve_remote_digest` se queda esperando en `acquire()`.
+    /// Sin el timeout global (código actual) la llamada nunca retorna.
+    ///
+    /// `start_paused` deja que Tokio auto-avance el reloj mientras el futuro
+    /// está bloqueado en `acquire()` (sin I/O real), así el test termina en
+    /// milisegundos en lugar de esperar 30s de wall-clock.
+    #[tokio::test(start_paused = true)]
+    async fn test_check_remote_digest_timeout_handled() {
+        let _guard = sem_test_lock().lock().await;
+        let sem = digest_semaphore();
+
+        // Ocupa todos los permisos para forzar el bloqueo en `acquire()`.
+        let available = sem.available_permits();
+        let mut held = Vec::with_capacity(available);
+        for _ in 0..available {
+            held.push(sem.acquire().await.expect("permiso de semáforo"));
+        }
+
+        let outcome = tokio::time::timeout(
+            DIGEST_TIMEOUT + Duration::from_secs(5),
+            check_remote_digest_impl("nginx:latest", None),
+        )
+        .await;
+
+        drop(held);
+
+        match outcome {
+            Ok(Err(e)) => assert!(
+                e.contains(DIGEST_TIMEOUT_MSG),
+                "se esperaba Err(\"{DIGEST_TIMEOUT_MSG}\"), se obtuvo Err({e})"
+            ),
+            Ok(Ok(_)) => {
+                panic!("se esperaba timeout, pero check_remote_digest_impl completó la resolución")
+            }
+            Err(_) => panic!(
+                "check_remote_digest_impl superó el deadline de prueba: falta el timeout global \
+                 ({DIGEST_TIMEOUT:?}) que cubra `acquire()` (S5)"
+            ),
+        }
+    }
+
+    /// S5 (wrapper): igual que el anterior pero ejercitando la función
+    /// pública `check_remote_digest_with_docker`, que debe propagar el mismo
+    /// `Err(DIGEST_TIMEOUT_MSG)`.
+    #[tokio::test(start_paused = true)]
+    async fn test_check_remote_digest_global_timeout() {
+        let _guard = sem_test_lock().lock().await;
+        let sem = digest_semaphore();
+
+        // Ocupa todos los permisos para forzar el bloqueo en `acquire()`.
+        let available = sem.available_permits();
+        let mut held = Vec::with_capacity(available);
+        for _ in 0..available {
+            held.push(sem.acquire().await.expect("permiso de semáforo"));
+        }
+
+        // Cliente Docker *lazy*: para una imagen de docker.io no se contacta
+        // el daemon (se ignora), así que apuntar a un endpoint inalcanzable
+        // es suficiente y no afecta a la prueba.
+        let docker =
+            Docker::connect_with_http("http://127.0.0.1:1", 120, bollard::API_DEFAULT_VERSION)
+                .expect("cliente Docker lazy para tests");
+
+        let outcome = tokio::time::timeout(
+            DIGEST_TIMEOUT + Duration::from_secs(5),
+            check_remote_digest_with_docker("nginx:latest", &docker),
+        )
+        .await;
+
+        drop(held);
+
+        match outcome {
+            Ok(Err(e)) => assert!(
+                e.contains(DIGEST_TIMEOUT_MSG),
+                "se esperaba Err(\"{DIGEST_TIMEOUT_MSG}\"), se obtuvo Err({e})"
+            ),
+            Ok(Ok(_)) => panic!(
+                "se esperaba timeout, pero check_remote_digest_with_docker completó la resolución"
+            ),
+            Err(_) => panic!(
+                "check_remote_digest_with_docker superó el deadline de prueba: falta el timeout \
+                 global ({DIGEST_TIMEOUT:?}) que cubra `acquire()` (S5)"
+            ),
         }
     }
 }
