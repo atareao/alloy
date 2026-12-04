@@ -1,30 +1,34 @@
 //! Planificación de los `configs:` inline de Docker Compose para
-//! [`crate::updates::handlers::recreate_container`] (issue #222).
+//! [`crate::updates::handlers::recreate_container`] (issues #222 y #229).
 //!
 //! El engine NO expone los ficheros `configs:` inline en el spec del contenedor
 //! (ni en el inspect de la API 1.52 ni como config objects sin swarm), así que
-//! una recreación por spec-copy los pierde. Este módulo los detecta a partir de
-//! los labels de compose (`com.docker.compose.project.config_files`,
-//! `com.docker.compose.project.working_dir`, `com.docker.compose.project`,
-//! `com.docker.compose.service`) y produce un plan puro —
-//! [`plan_inline_configs`] — con los ficheros que hay que materializar en el
-//! rootfs del contenedor nuevo ANTES de arrancarlo.
+//! una recreación por spec-copy los pierde. Este módulo:
+//! - resuelve el stack por los labels de compose
+//!   ([`resolve_stack_compose`]), sin variables de entorno: `working_dir` si
+//!   contiene un compose reconocible, o el directorio padre de la primera
+//!   entrada de `config_files`;
+//! - planifica los targets ([`plan_inline_configs`]) desde el compose o desde
+//!   el manifest cacheado por proyecto (SQLite) cuando el compose ya no es
+//!   localizable;
+//! - aporta el `content:` interpolado como fallback (issue #222) mientras el
+//!   contenido autoritativo se descarga del contenedor antiguo en
+//!   [`crate::updates::handlers::recreate_container`].
 //!
-//! Limitaciones documentadas (issue #222):
+//! Limitaciones documentadas:
 //! - Solo `configs` top-level con `content:` inline; `file:`/`external: true`
 //!   quedan fuera del plan (se conservan como hoy).
 //! - Merge multi-fichero simplificado: mapa `configs` last-wins y `configs`
 //!   del servicio fusionados por `source` last-wins.
 //! - La interpolación usa SOLO el `.env` del stack; el entorno de alloy no
 //!   participa.
-//! - Fail-closed: un proyecto compose con `config_files` y sin
-//!   `ALLOY_COMPOSE_STACKS_DIR` configurada aborta la recreación (no se puede
-//!   descartar la existencia de configs inline sin leer el compose).
+//! - Fail-closed: sin compose localizable **ni** manifest cacheado la
+//!   recreación aborta (no se puede descartar la existencia de configs inline).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::models::{
     LABEL_COMPOSE_CONFIG_FILES, LABEL_COMPOSE_PROJECT, LABEL_COMPOSE_SERVICE,
@@ -35,13 +39,46 @@ use crate::models::{
 /// `mode` en la sintaxis larga.
 pub const DEFAULT_CONFIG_MODE: u32 = 0o400;
 
-/// Un fichero inline a materializar en el rootfs del contenedor nuevo.
+/// Nombres de fichero compose reconocidos, en orden de detección.
+pub const COMPOSE_FILE_NAMES: [&str; 4] = [
+    "compose.yaml",
+    "compose.yml",
+    "docker-compose.yaml",
+    "docker-compose.yml",
+];
+
+/// Stack compose resuelto a partir de los labels del contenedor (issue #229).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedCompose {
+    /// Label `com.docker.compose.project`.
+    pub project: String,
+    /// Directorio del stack (contiene el compose).
+    pub dir: PathBuf,
+    /// Fichero compose detectado dentro de `dir`.
+    pub file: PathBuf,
+}
+
+/// Target inline serializable para el manifest cacheado por proyecto.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigTarget {
+    /// Ruta absoluta dentro del contenedor.
+    pub target: String,
+    /// Modo declarado en el compose (fallback si no hay descarga).
+    pub mode: u32,
+    /// UID declarado en el compose.
+    pub uid: u32,
+    /// GID declarado en el compose.
+    pub gid: u32,
+}
+
+/// Un fichero inline planificado a materializar en el rootfs del contenedor nuevo.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InlineConfigFile {
     /// Ruta absoluta dentro del contenedor (el `target` del compose).
     pub target: PathBuf,
-    /// Contenido final (ya interpolado).
-    pub content: Vec<u8>,
+    /// Contenido interpolado del compose (fallback si la descarga falla).
+    /// `None` cuando los targets proceden del manifest cacheado.
+    pub content: Option<Vec<u8>>,
     /// Modo octal del fichero (compose `mode` o [`DEFAULT_CONFIG_MODE`]).
     pub mode: u32,
     /// UID propietario (compose `uid`, por defecto 0).
@@ -50,15 +87,45 @@ pub struct InlineConfigFile {
     pub gid: u32,
 }
 
+/// Fichero ya materializable con su contenido y metadatos definitivos.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MaterializedFile {
+    /// Ruta absoluta dentro del contenedor.
+    pub target: PathBuf,
+    /// Contenido definitivo (del contenedor antiguo o interpolado).
+    pub content: Vec<u8>,
+    /// Modo real del fichero.
+    pub mode: u32,
+    /// UID real del fichero.
+    pub uid: u32,
+    /// GID real del fichero.
+    pub gid: u32,
+}
+
 /// Errores de la planificación de configs inline. Cualquiera de ellos aborta
 /// la recreación (fail-closed) antes de arrancar el contenedor nuevo.
 #[derive(Debug, thiserror::Error)]
 pub enum ComposeConfigsError {
-    /// Proyecto compose detectado pero `ALLOY_COMPOSE_STACKS_DIR` sin
-    /// configurar: no se puede leer el compose para descartar configs inline.
-    #[error("ALLOY_COMPOSE_STACKS_DIR sin configurar: no se puede verificar/materializar configs inline del stack '{project}'")]
-    NoStacksDir {
-        /// Valor del label `com.docker.compose.project`.
+    /// No se pudo localizar dinámicamente el compose del stack (labels
+    /// obsoletos o fichero movido) y no hay manifest cacheado.
+    #[error(
+        "no se pudo localizar el compose del stack '{project}': {tried}. \
+         Redeploya el stack para reescribir sus labels de compose o siembra un \
+         manifest cacheado"
+    )]
+    StackNotResolved {
+        /// Proyecto compose (o cadena vacía si falta el label).
+        project: String,
+        /// Detalle de las rutas probadas y por qué fallaron.
+        tried: String,
+    },
+    /// Hay labels compose pero ni compose localizable ni manifest cacheado.
+    #[error(
+        "sin compose localizable para '{project}' ni manifest cacheado: \
+         no se pueden resolver los configs inline (fail-closed)"
+    )]
+    NoComposeSource {
+        /// Proyecto compose.
         project: String,
     },
     /// Label compose necesario ausente con `config_files` presente.
@@ -68,16 +135,6 @@ pub enum ComposeConfigsError {
         label: &'static str,
         /// Label `config_files` que disparó la detección.
         files_label: &'static str,
-    },
-    /// Una entrada de `config_files` no está bajo `working_dir`.
-    #[error(
-        "entrada de config_files '{entry}' fuera de working_dir '{working_dir}' (fail-closed)"
-    )]
-    FileOutsideWorkingDir {
-        /// Entrada de `config_files` no resoluble.
-        entry: String,
-        /// Label `working_dir`.
-        working_dir: String,
     },
     /// Error de E/S leyendo el compose o el `.env` del stack.
     #[error("no se pudo leer '{path}': {source}")]
@@ -147,50 +204,229 @@ struct ServiceConfigEntry {
     gid: Option<u32>,
 }
 
+/// Resuelve el `(dir del stack, fichero compose)` a partir de los labels del
+/// contenedor (issue #229), sin variables de entorno.
+///
+/// Cadena (la primera que resuelve gana):
+/// 1. label `com.docker.compose.project.working_dir`, si el directorio existe y
+///    contiene un compose reconocible ([`COMPOSE_FILE_NAMES`]);
+/// 2. directorio padre de la primera entrada de
+///    `com.docker.compose.project.config_files`, si contiene un compose.
+///
+/// `Ok(None)` si el contenedor no tiene labels de compose.
+pub fn resolve_stack_compose(
+    labels: &HashMap<String, String>,
+) -> Result<Option<ResolvedCompose>, ComposeConfigsError> {
+    let config_files = labels
+        .get(LABEL_COMPOSE_CONFIG_FILES)
+        .map(String::as_str)
+        .filter(|v| !v.trim().is_empty());
+    let working_dir = labels
+        .get(LABEL_COMPOSE_WORKING_DIR)
+        .map(String::as_str)
+        .filter(|v| !v.trim().is_empty());
+    if config_files.is_none() && working_dir.is_none() {
+        return Ok(None);
+    }
+
+    let mut tried = Vec::new();
+
+    // 1. working_dir.
+    if let Some(wd) = working_dir {
+        let dir = PathBuf::from(wd);
+        if dir.is_dir() {
+            if let Some(file) = find_compose_file(&dir) {
+                return Ok(Some(ResolvedCompose {
+                    project: required_project(labels)?,
+                    dir,
+                    file,
+                }));
+            }
+            tried.push(format!("{wd}: sin compose reconocible"));
+        } else {
+            tried.push(format!("{wd}: directorio inexistente"));
+        }
+    }
+
+    // 2. directorio padre de la primera entrada de config_files.
+    if let Some(entries) = config_files {
+        if let Some(entry) = entries.split(',').map(str::trim).find(|e| !e.is_empty()) {
+            match Path::new(entry).parent() {
+                Some(parent) if !parent.as_os_str().is_empty() => {
+                    if parent.is_dir() {
+                        if let Some(file) = find_compose_file(parent) {
+                            return Ok(Some(ResolvedCompose {
+                                project: required_project(labels)?,
+                                dir: parent.to_path_buf(),
+                                file,
+                            }));
+                        }
+                        tried.push(format!("{entry}: dir padre sin compose reconocible"));
+                    } else {
+                        tried.push(format!("{entry}: directorio padre inexistente"));
+                    }
+                }
+                _ => tried.push(format!("{entry}: sin directorio padre")),
+            }
+        }
+    }
+
+    Err(ComposeConfigsError::StackNotResolved {
+        project: labels
+            .get(LABEL_COMPOSE_PROJECT)
+            .cloned()
+            .unwrap_or_default(),
+        tried: tried.join("; "),
+    })
+}
+
+/// Primer fichero compose reconocible dentro de `dir`, probando
+/// [`COMPOSE_FILE_NAMES`] en orden.
+fn find_compose_file(dir: &Path) -> Option<PathBuf> {
+    COMPOSE_FILE_NAMES
+        .iter()
+        .map(|name| dir.join(name))
+        .find(|path| path.is_file())
+}
+
+/// Label `com.docker.compose.project` obligatorio para cachear por proyecto.
+fn required_project(labels: &HashMap<String, String>) -> Result<String, ComposeConfigsError> {
+    labels
+        .get(LABEL_COMPOSE_PROJECT)
+        .cloned()
+        .filter(|p| !p.is_empty())
+        .ok_or(ComposeConfigsError::MissingLabel {
+            label: LABEL_COMPOSE_PROJECT,
+            files_label: LABEL_COMPOSE_CONFIG_FILES,
+        })
+}
+
 /// Calcula el plan de ficheros inline a materializar en el contenedor nuevo.
 ///
-/// Devuelve una lista **vacía** (no-op) si el contenedor no es de compose (sin
-/// `config_files`) o si su servicio no usa ninguna config inline. Cualquier
-/// error de detección/parseo/interpolación es fail-closed: la recreación debe
-/// abortarse antes de `start`.
-///
-/// `labels` son los labels del inspect del contenedor, `service` el valor del
-/// label `com.docker.compose.service` y `stacks_dir` la raíz de stacks montada
-/// dentro de alloy (`ALLOY_COMPOSE_STACKS_DIR`).
+/// Devuelve una lista **vacía** (no-op) si el contenedor no es de compose. Si
+/// `resolved` está presente, los targets y el `content:` de fallback se leen
+/// del compose; si no, se usan los `cached` (manifest por proyecto). Sin
+/// ninguna de las dos fuentes, fail-closed.
 pub fn plan_inline_configs(
     labels: &HashMap<String, String>,
     service: &str,
-    stacks_dir: Option<&Path>,
+    resolved: Option<&ResolvedCompose>,
+    cached: Option<&[ConfigTarget]>,
 ) -> Result<Vec<InlineConfigFile>, ComposeConfigsError> {
-    let config_files = match labels.get(LABEL_COMPOSE_CONFIG_FILES) {
-        None => return Ok(Vec::new()),
-        Some(v) => v,
-    };
+    let has_compose_labels = labels.contains_key(LABEL_COMPOSE_CONFIG_FILES)
+        || labels.contains_key(LABEL_COMPOSE_WORKING_DIR);
+    if !has_compose_labels {
+        return Ok(Vec::new());
+    }
     if service.is_empty() {
         return Err(ComposeConfigsError::MissingLabel {
             label: LABEL_COMPOSE_SERVICE,
             files_label: LABEL_COMPOSE_CONFIG_FILES,
         });
     }
-    let working_dir =
-        labels
-            .get(LABEL_COMPOSE_WORKING_DIR)
-            .ok_or(ComposeConfigsError::MissingLabel {
-                label: LABEL_COMPOSE_WORKING_DIR,
-                files_label: LABEL_COMPOSE_CONFIG_FILES,
-            })?;
-    let project = labels
-        .get(LABEL_COMPOSE_PROJECT)
-        .ok_or(ComposeConfigsError::MissingLabel {
-            label: LABEL_COMPOSE_PROJECT,
-            files_label: LABEL_COMPOSE_CONFIG_FILES,
-        })?;
-    let stacks_dir = stacks_dir.ok_or_else(|| ComposeConfigsError::NoStacksDir {
-        project: project.clone(),
-    })?;
+    if let Some(resolved) = resolved {
+        match plan_from_compose(labels, service, resolved)? {
+            // Servicio presente en el compose (con o sin configs inline).
+            Some(files) => return Ok(files),
+            // Servicio ausente del compose: no vaciar el cache; si lo hay, se
+            // materializa desde el manifest; si no, fail-closed.
+            None => {
+                if let Some(cached) = cached {
+                    return plan_from_cache(cached);
+                }
+                return Err(ComposeConfigsError::NoComposeSource {
+                    project: labels
+                        .get(LABEL_COMPOSE_PROJECT)
+                        .cloned()
+                        .unwrap_or_default(),
+                });
+            }
+        }
+    }
+    if let Some(cached) = cached {
+        return plan_from_cache(cached);
+    }
+    Err(ComposeConfigsError::NoComposeSource {
+        project: labels
+            .get(LABEL_COMPOSE_PROJECT)
+            .cloned()
+            .unwrap_or_default(),
+    })
+}
 
-    let compose_dir = stacks_dir.join(project);
-    let merged = read_and_merge(config_files, working_dir, &compose_dir)?;
+/// Valida un target inline: absoluto y sin `..`/`.`.
+///
+/// Se aplica tanto a los targets del compose como a los del manifest cacheado
+/// (un cache manipulado no debe poder escribir fuera de la ruta esperada).
+fn validate_target(target: &str) -> Result<(), ComposeConfigsError> {
+    if !target.starts_with('/') {
+        return Err(ComposeConfigsError::InvalidTarget {
+            target: target.to_string(),
+        });
+    }
+    if Path::new(target).components().any(|c| {
+        matches!(
+            c,
+            std::path::Component::ParentDir | std::path::Component::CurDir
+        )
+    }) {
+        return Err(ComposeConfigsError::InvalidTarget {
+            target: target.to_string(),
+        });
+    }
+    Ok(())
+}
+
+/// Plan desde el manifest cacheado (sin contenido: el contenido viene del
+/// contenedor antiguo). Valida cada target igual que el camino compose.
+fn plan_from_cache(cached: &[ConfigTarget]) -> Result<Vec<InlineConfigFile>, ComposeConfigsError> {
+    cached
+        .iter()
+        .map(|target| {
+            validate_target(&target.target)?;
+            Ok(InlineConfigFile {
+                target: PathBuf::from(&target.target),
+                content: None,
+                mode: target.mode,
+                uid: target.uid,
+                gid: target.gid,
+            })
+        })
+        .collect()
+}
+
+/// Serializa los targets de un plan para el manifest cacheado (sin contenido).
+pub fn manifest_from_plan(plan: &[InlineConfigFile]) -> Vec<ConfigTarget> {
+    plan.iter()
+        .map(|file| ConfigTarget {
+            target: file.target.display().to_string(),
+            mode: file.mode,
+            uid: file.uid,
+            gid: file.gid,
+        })
+        .collect()
+}
+
+/// Deserializa el `targets_json` de un manifest cacheado.
+pub fn parse_manifest(targets_json: &str) -> Result<Vec<ConfigTarget>, ComposeConfigsError> {
+    serde_json::from_str(targets_json).map_err(|e| ComposeConfigsError::Parse {
+        path: "<manifest>".to_string(),
+        message: e.to_string(),
+    })
+}
+
+/// Plan a partir del compose resuelto (targets + `content:` interpolado).
+///
+/// `Ok(None)` si el servicio no existe en el compose (para distinguirlo de un
+/// servicio presente sin configs inline, que es `Ok(Some(vec![]))`).
+fn plan_from_compose(
+    labels: &HashMap<String, String>,
+    service: &str,
+    resolved: &ResolvedCompose,
+) -> Result<Option<Vec<InlineConfigFile>>, ComposeConfigsError> {
+    let files = compose_files(labels, resolved);
+    let merged = read_and_merge(&files)?;
+    let error_path = resolved.file.display().to_string();
 
     // Entradas `configs:` del servicio, fusionadas por `source` (last-wins).
     let Some(entries) = merged
@@ -198,19 +434,24 @@ pub fn plan_inline_configs(
         .get(service)
         .and_then(|s| s.configs.as_ref())
     else {
-        return Ok(Vec::new());
+        // Servicio ausente (o sin `configs:`): distinguimos ambos casos.
+        return if merged.services.contains_key(service) {
+            Ok(Some(Vec::new()))
+        } else {
+            Ok(None)
+        };
     };
     let mut by_source: BTreeMap<String, ServiceConfigEntry> = BTreeMap::new();
     for raw in entries {
         let entry =
             parse_service_config_entry(raw).map_err(|message| ComposeConfigsError::Parse {
-                path: config_files.clone(),
+                path: error_path.clone(),
                 message,
             })?;
         by_source.insert(entry.source.clone(), entry);
     }
 
-    let env = load_stack_env(&compose_dir)?;
+    let env = load_stack_env(&resolved.dir)?;
     let mut plan = Vec::new();
     let mut targets_seen: BTreeSet<String> = BTreeSet::new();
     for (source, entry) in by_source {
@@ -221,7 +462,7 @@ pub fn plan_inline_configs(
             });
         };
         let Some(content) = inline_content(def).map_err(|message| ComposeConfigsError::Parse {
-            path: config_files.clone(),
+            path: error_path.clone(),
             message,
         })?
         else {
@@ -233,83 +474,57 @@ pub fn plan_inline_configs(
             // Sintaxis corta: el target por defecto es `/<name>`.
             None => format!("/{source}"),
         };
-        if !target.starts_with('/') {
-            return Err(ComposeConfigsError::InvalidTarget { target });
-        }
-        // Defense-in-depth: `..`/`.` en el target podría escribir fuera de la
-        // ruta esperada dentro del contenedor.
-        if Path::new(&target).components().any(|c| {
-            matches!(
-                c,
-                std::path::Component::ParentDir | std::path::Component::CurDir
-            )
-        }) {
-            return Err(ComposeConfigsError::InvalidTarget { target });
-        }
+        validate_target(&target)?;
         // Dos sources con el mismo target son un conflicto que compose
         // rechazaría: fail-closed en vez de un orden de materialización arbitrario.
         if !targets_seen.insert(target.clone()) {
             return Err(ComposeConfigsError::Parse {
-                path: config_files.clone(),
+                path: error_path.clone(),
                 message: format!("target '{target}' duplicado entre configs distintas"),
             });
         }
         let interpolated = interpolate(&content, &env)?;
         plan.push(InlineConfigFile {
             target: PathBuf::from(target),
-            content: interpolated.into_bytes(),
+            content: Some(interpolated.into_bytes()),
             mode: entry.mode.unwrap_or(DEFAULT_CONFIG_MODE),
             uid: entry.uid.unwrap_or(0),
             gid: entry.gid.unwrap_or(0),
         });
     }
-    Ok(plan)
+    Ok(Some(plan))
 }
 
-/// Lee y fusiona, en orden, los ficheros de `config_files` (separados por
-/// comas; el `:` es legal en rutas POSIX y NO es separador), resolviendo cada
-/// entrada host como `<stacks_dir>/<project>/<ruta relativa a working_dir>`.
+/// Ficheros a mergear: el compose resuelto primero y, después, las entradas
+/// existentes de `config_files` (same-path mounts ⇒ paths absolutos válidos).
+fn compose_files(labels: &HashMap<String, String>, resolved: &ResolvedCompose) -> Vec<PathBuf> {
+    let mut files = vec![resolved.file.clone()];
+    if let Some(entries) = labels.get(LABEL_COMPOSE_CONFIG_FILES) {
+        for entry in entries.split(',').map(str::trim).filter(|e| !e.is_empty()) {
+            let path = PathBuf::from(entry);
+            if path != resolved.file && path.is_file() && !files.contains(&path) {
+                files.push(path);
+            }
+        }
+    }
+    files
+}
+
+/// Lee y fusiona, en orden, los ficheros compose dados.
 ///
 /// Merge simplificado: mapa top-level `configs` last-wins; `configs` del
 /// servicio se fusionan por `source` last-wins.
-fn read_and_merge(
-    config_files: &str,
-    working_dir: &str,
-    compose_dir: &Path,
-) -> Result<ComposeDoc, ComposeConfigsError> {
+fn read_and_merge(files: &[PathBuf]) -> Result<ComposeDoc, ComposeConfigsError> {
     let mut configs: BTreeMap<String, serde_yaml::Value> = BTreeMap::new();
     let mut services: BTreeMap<String, ServiceDef> = BTreeMap::new();
-    for entry in config_files.split(',').map(str::trim) {
-        if entry.is_empty() {
-            continue;
-        }
-        let rel = Path::new(entry).strip_prefix(working_dir).map_err(|_| {
-            ComposeConfigsError::FileOutsideWorkingDir {
-                entry: entry.to_string(),
-                working_dir: working_dir.to_string(),
-            }
-        })?;
-        // Defense-in-depth: `..`/`.` en la parte relativa escaparían del
-        // working_dir resuelto ⇒ fail-closed.
-        if rel.components().any(|c| {
-            matches!(
-                c,
-                std::path::Component::ParentDir | std::path::Component::CurDir
-            )
-        }) {
-            return Err(ComposeConfigsError::FileOutsideWorkingDir {
-                entry: entry.to_string(),
-                working_dir: working_dir.to_string(),
-            });
-        }
-        let path = compose_dir.join(rel);
-        let text = std::fs::read_to_string(&path).map_err(|e| ComposeConfigsError::Io {
+    for path in files {
+        let text = std::fs::read_to_string(path).map_err(|e| ComposeConfigsError::Io {
             path: path.display().to_string(),
             source: e,
         })?;
         let doc: ComposeDoc =
             serde_yaml::from_str(&text).map_err(|e| ComposeConfigsError::Parse {
-                path: entry.to_string(),
+                path: path.display().to_string(),
                 message: e.to_string(),
             })?;
         for (k, v) in doc.configs {
@@ -662,7 +877,7 @@ fn is_name_char(c: char) -> bool {
 /// root) para todos los ancestros de cada target y el fichero con su
 /// `mode`/`uid`/`gid`. Las rutas son relativas a `/` para poder extraer con
 /// `path = "/"`.
-pub fn build_tar(files: &[InlineConfigFile]) -> Result<Vec<u8>, ComposeConfigsError> {
+pub fn build_tar(files: &[MaterializedFile]) -> Result<Vec<u8>, ComposeConfigsError> {
     let mut builder = tar::Builder::new(Vec::new());
     // Ancestros de todos los targets (sin el propio fichero ni '/'), ordenados
     // para que los padres precedan a los hijos.
@@ -765,21 +980,42 @@ mod tests {
         (root, labels)
     }
 
-    fn plan_with(root: &TempDir, labels: &HashMap<String, String>) -> Vec<InlineConfigFile> {
-        plan_inline_configs(labels, SERVICE, Some(root.path())).expect("plan ok")
+    /// Resuelve el stack por labels y planifica (camino compose localizable).
+    fn plan_with(labels: &HashMap<String, String>) -> Vec<InlineConfigFile> {
+        let resolved = resolve_stack_compose(labels).expect("resolver ok");
+        plan_inline_configs(labels, SERVICE, resolved.as_ref(), None).expect("plan ok")
+    }
+
+    /// Primer error del camino resolver→plan (resolver gana si falla).
+    fn plan_err(labels: &HashMap<String, String>) -> ComposeConfigsError {
+        match resolve_stack_compose(labels) {
+            Err(e) => e,
+            Ok(resolved) => {
+                plan_inline_configs(labels, SERVICE, resolved.as_ref(), None).unwrap_err()
+            }
+        }
+    }
+
+    fn cached_targets() -> Vec<ConfigTarget> {
+        vec![ConfigTarget {
+            target: "/app/config.json".to_string(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+        }]
     }
 
     // ── Detección ────────────────────────────────────────────
 
     #[test]
     fn detect_should_return_empty_plan_when_no_compose_labels() {
-        let plan = plan_inline_configs(&HashMap::new(), SERVICE, None).expect("sin plan");
+        let plan = plan_inline_configs(&HashMap::new(), SERVICE, None, None).expect("sin plan");
         assert!(plan.is_empty(), "sin labels compose no hay nada que hacer");
     }
 
     #[test]
     fn detect_should_return_empty_plan_when_service_has_no_inline_configs() {
-        let (root, labels) = stack_fixture(&[(
+        let (_root, labels) = stack_fixture(&[(
             "compose.yaml",
             r"
 configs:
@@ -792,13 +1028,13 @@ services:
       - fileconf
 ",
         )]);
-        let plan = plan_with(&root, &labels);
+        let plan = plan_with(&labels);
         assert!(plan.is_empty(), "configs con file: están fuera de scope");
     }
 
     #[test]
     fn detect_should_return_empty_plan_when_service_has_no_configs_key() {
-        let (root, labels) = stack_fixture(&[(
+        let (_root, labels) = stack_fixture(&[(
             "compose.yaml",
             r"
 services:
@@ -806,12 +1042,12 @@ services:
     image: alpine
 ",
         )]);
-        assert!(plan_with(&root, &labels).is_empty());
+        assert!(plan_with(&labels).is_empty());
     }
 
     #[test]
     fn detect_short_syntax_should_plan_target_slash_name_with_default_mode() {
-        let (root, labels) = stack_fixture(&[(
+        let (_root, labels) = stack_fixture(&[(
             "compose.yaml",
             r"
 configs:
@@ -824,18 +1060,18 @@ services:
       - appconf
 ",
         )]);
-        let plan = plan_with(&root, &labels);
+        let plan = plan_with(&labels);
         assert_eq!(plan.len(), 1);
         assert_eq!(plan[0].target, PathBuf::from("/appconf"));
         assert_eq!(plan[0].mode, 0o400);
         assert_eq!(plan[0].uid, 0);
         assert_eq!(plan[0].gid, 0);
-        assert_eq!(plan[0].content, b"hello");
+        assert_eq!(plan[0].content.as_deref(), Some(&b"hello"[..]));
     }
 
     #[test]
     fn detect_long_syntax_should_respect_target_mode_uid_gid() {
-        let (root, labels) = stack_fixture(&[(
+        let (_root, labels) = stack_fixture(&[(
             "compose.yaml",
             r"
 configs:
@@ -852,16 +1088,258 @@ services:
         gid: '1000'
 ",
         )]);
-        let plan = plan_with(&root, &labels);
+        let plan = plan_with(&labels);
         assert_eq!(plan[0].target, PathBuf::from("/etc/app/app.yaml"));
         assert_eq!(plan[0].mode, 0o440);
         assert_eq!(plan[0].uid, 1000);
         assert_eq!(plan[0].gid, 1000);
     }
 
+    // ── Resolución por labels de compose ─────────────────────
+
     #[test]
-    fn detect_should_fail_closed_without_stacks_dir_for_compose_container() {
-        let (_, labels) = stack_fixture(&[(
+    fn resolve_should_return_none_without_compose_labels() {
+        let resolved = resolve_stack_compose(&HashMap::new()).expect("sin labels");
+        assert!(resolved.is_none(), "sin labels compose no hay stack");
+    }
+
+    #[test]
+    fn resolve_should_use_working_dir_when_it_contains_compose() {
+        let (_root, labels) = stack_fixture(&[("compose.yaml", "services: {}\n")]);
+        let resolved = resolve_stack_compose(&labels)
+            .expect("resolver")
+            .expect("working_dir resoluble");
+        assert_eq!(resolved.project, PROJECT);
+        assert_eq!(
+            resolved.dir,
+            PathBuf::from(labels.get(LABEL_COMPOSE_WORKING_DIR).expect("wd"))
+        );
+        assert_eq!(
+            resolved.file.file_name().and_then(|n| n.to_str()),
+            Some("compose.yaml")
+        );
+    }
+
+    #[test]
+    fn resolve_should_use_config_files_parent_when_working_dir_missing() {
+        let root = TempDir::new().expect("tempdir");
+        let dir = root.path().join("webs").join("martaprat.es");
+        std::fs::create_dir_all(&dir).expect("dir");
+        let file = dir.join("compose.yml");
+        std::fs::write(&file, "services: {}\n").expect("compose");
+        let labels = HashMap::from([
+            (
+                LABEL_COMPOSE_CONFIG_FILES.to_string(),
+                file.display().to_string(),
+            ),
+            (LABEL_COMPOSE_PROJECT.to_string(), "martaprat".to_string()),
+        ]);
+        let resolved = resolve_stack_compose(&labels)
+            .expect("resolver")
+            .expect("config_files resoluble");
+        assert_eq!(resolved.dir, dir);
+        assert_eq!(resolved.file, file);
+    }
+
+    #[test]
+    fn resolve_should_detect_compose_yml() {
+        let (_root, labels) = stack_fixture(&[("compose.yml", "services: {}\n")]);
+        let resolved = resolve_stack_compose(&labels)
+            .expect("resolver")
+            .expect("compose.yml detectable");
+        assert_eq!(
+            resolved.file.file_name().and_then(|n| n.to_str()),
+            Some("compose.yml")
+        );
+    }
+
+    #[test]
+    fn resolve_should_fall_back_to_config_files_when_working_dir_has_no_compose() {
+        let root = TempDir::new().expect("tempdir");
+        let wd = root.path().join("proj");
+        std::fs::create_dir_all(&wd).expect("wd");
+        let outside = root.path().join("otro").join("compose.yaml");
+        std::fs::create_dir_all(outside.parent().expect("padre")).expect("dir");
+        std::fs::write(&outside, "services: {}\n").expect("compose");
+        let labels = HashMap::from([
+            (
+                LABEL_COMPOSE_WORKING_DIR.to_string(),
+                wd.display().to_string(),
+            ),
+            (
+                LABEL_COMPOSE_CONFIG_FILES.to_string(),
+                outside.display().to_string(),
+            ),
+            (LABEL_COMPOSE_PROJECT.to_string(), PROJECT.to_string()),
+        ]);
+        let resolved = resolve_stack_compose(&labels)
+            .expect("resolver")
+            .expect("fallback a config_files");
+        assert_eq!(resolved.dir, outside.parent().expect("padre"));
+    }
+
+    #[test]
+    fn resolve_should_fail_closed_on_obsolete_label_without_cache() {
+        let labels = HashMap::from([
+            (
+                LABEL_COMPOSE_WORKING_DIR.to_string(),
+                "/opt/stacks/matrix".to_string(),
+            ),
+            (
+                LABEL_COMPOSE_CONFIG_FILES.to_string(),
+                "/opt/stacks/matrix/compose.yaml".to_string(),
+            ),
+            (LABEL_COMPOSE_PROJECT.to_string(), "matrix".to_string()),
+        ]);
+        let err = resolve_stack_compose(&labels).expect_err("label obsoleto");
+        assert!(
+            matches!(err, ComposeConfigsError::StackNotResolved { .. }),
+            "label obsoleto sin cache debe ser fail-closed: {err:?}"
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("/opt/stacks/matrix"),
+            "diagnóstico con el path inexistente: {msg}"
+        );
+        assert!(
+            msg.to_lowercase().contains("redeploy"),
+            "diagnóstico con sugerencia de redeploy: {msg}"
+        );
+    }
+
+    #[test]
+    fn detect_should_fail_closed_when_service_label_missing() {
+        let (_root, labels) = stack_fixture(&[("compose.yaml", "services: {}")]);
+        let err = plan_inline_configs(&labels, "", None, None).unwrap_err();
+        assert!(
+            matches!(err, ComposeConfigsError::MissingLabel { .. }),
+            "service vacío con config_files presente debe fallar: {err:?}"
+        );
+    }
+
+    // ── Manifest cacheado ────────────────────────────────────
+
+    fn cached_labels() -> HashMap<String, String> {
+        HashMap::from([
+            (
+                LABEL_COMPOSE_WORKING_DIR.to_string(),
+                "/opt/stacks/matrix".to_string(),
+            ),
+            (
+                LABEL_COMPOSE_CONFIG_FILES.to_string(),
+                "/opt/stacks/matrix/compose.yaml".to_string(),
+            ),
+            (LABEL_COMPOSE_PROJECT.to_string(), "matrix".to_string()),
+            (LABEL_COMPOSE_SERVICE.to_string(), SERVICE.to_string()),
+        ])
+    }
+
+    #[test]
+    fn plan_should_use_cached_manifest_when_compose_is_not_localizable() {
+        let labels = cached_labels();
+        let plan = plan_inline_configs(&labels, SERVICE, None, Some(&cached_targets()))
+            .expect("plan desde cache");
+        assert_eq!(plan.len(), 1);
+        assert_eq!(plan[0].target, PathBuf::from("/app/config.json"));
+        assert_eq!(plan[0].mode, 0o644);
+        assert_eq!(plan[0].uid, 0);
+        assert_eq!(plan[0].gid, 0);
+        assert!(
+            plan[0].content.is_none(),
+            "el cache no persiste contenido: debe venir del contenedor"
+        );
+    }
+
+    #[test]
+    fn plan_should_fail_closed_without_compose_and_without_cache() {
+        let labels = cached_labels();
+        let err = plan_inline_configs(&labels, SERVICE, None, None).expect_err("sin fuente");
+        assert!(
+            matches!(err, ComposeConfigsError::NoComposeSource { .. }),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn plan_should_use_cache_when_service_is_missing_from_compose() {
+        // Compose localizable pero SIN el servicio del label: no debe vaciar el
+        // cache; se materializa desde el manifest existente.
+        let (_root, labels) = stack_fixture(&[(
+            "compose.yaml",
+            r"
+services:
+  otro:
+    image: alpine
+",
+        )]);
+        let resolved = resolve_stack_compose(&labels)
+            .expect("resolver")
+            .expect("compose localizable");
+        let plan = plan_inline_configs(&labels, SERVICE, Some(&resolved), Some(&cached_targets()))
+            .expect("servicio ausente ⇒ cache");
+        assert_eq!(plan.len(), 1, "no debe vaciarse el cache");
+        assert_eq!(plan[0].target, PathBuf::from("/app/config.json"));
+        assert!(plan[0].content.is_none(), "contenido desde el contenedor");
+    }
+
+    #[test]
+    fn plan_should_fail_closed_when_service_is_missing_and_no_cache() {
+        let (_root, labels) = stack_fixture(&[(
+            "compose.yaml",
+            r"
+services:
+  otro:
+    image: alpine
+",
+        )]);
+        let resolved = resolve_stack_compose(&labels)
+            .expect("resolver")
+            .expect("compose localizable");
+        let err = plan_inline_configs(&labels, SERVICE, Some(&resolved), None)
+            .expect_err("servicio ausente sin cache ⇒ fail-closed");
+        assert!(
+            matches!(err, ComposeConfigsError::NoComposeSource { .. }),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn plan_should_fail_closed_on_relative_cached_target() {
+        let labels = cached_labels();
+        let targets = vec![ConfigTarget {
+            target: "etc/app.json".to_string(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+        }];
+        let err = plan_inline_configs(&labels, SERVICE, None, Some(&targets))
+            .expect_err("target relativo cacheado");
+        assert!(
+            matches!(err, ComposeConfigsError::InvalidTarget { .. }),
+            "target relativo del cache debe ser fail-closed: {err:?}"
+        );
+    }
+
+    #[test]
+    fn plan_should_fail_closed_on_parent_dir_cached_target() {
+        let labels = cached_labels();
+        let targets = vec![ConfigTarget {
+            target: "/../etc/app.json".to_string(),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+        }];
+        let err = plan_inline_configs(&labels, SERVICE, None, Some(&targets))
+            .expect_err("target con '..' cacheado");
+        assert!(
+            matches!(err, ComposeConfigsError::InvalidTarget { .. }),
+            "target con '..' del cache debe ser fail-closed: {err:?}"
+        );
+    }
+
+    #[test]
+    fn manifest_should_round_trip_targets_from_plan() {
+        let (_root, labels) = stack_fixture(&[(
             "compose.yaml",
             r"
 configs:
@@ -871,24 +1349,27 @@ services:
   web:
     image: alpine
     configs:
-      - appconf
+      - source: appconf
+        target: /etc/app/app.yaml
+        mode: 0440
+        uid: '1000'
+        gid: '1000'
 ",
         )]);
-        let err = plan_inline_configs(&labels, SERVICE, None).unwrap_err();
-        assert!(
-            matches!(err, ComposeConfigsError::NoStacksDir { .. }),
-            "sin ALLOY_COMPOSE_STACKS_DIR debe ser fail-closed: {err:?}"
+        let plan = plan_with(&labels);
+        let manifest = manifest_from_plan(&plan);
+        assert_eq!(
+            manifest,
+            vec![ConfigTarget {
+                target: "/etc/app/app.yaml".to_string(),
+                mode: 0o440,
+                uid: 1000,
+                gid: 1000,
+            }]
         );
-    }
-
-    #[test]
-    fn detect_should_fail_closed_when_service_label_missing() {
-        let (root, labels) = stack_fixture(&[("compose.yaml", "services: {}")]);
-        let err = plan_inline_configs(&labels, "", Some(root.path())).unwrap_err();
-        assert!(
-            matches!(err, ComposeConfigsError::MissingLabel { .. }),
-            "service vacío con config_files presente debe fallar: {err:?}"
-        );
+        let json = serde_json::to_string(&manifest).expect("json");
+        let back: Vec<ConfigTarget> = serde_json::from_str(&json).expect("parse");
+        assert_eq!(back, manifest);
     }
 
     // ── Interpolación ────────────────────────────────────────
@@ -972,7 +1453,7 @@ services:
 
     #[test]
     fn interpolate_should_use_stack_env_file() {
-        let (root, labels) = stack_fixture(&[
+        let (_root, labels) = stack_fixture(&[
             (
                 "compose.yaml",
                 r"
@@ -988,16 +1469,16 @@ services:
             ),
             (".env", "# comentario\nSECRET=abc\n"),
         ]);
-        let plan = plan_with(&root, &labels);
+        let plan = plan_with(&labels);
         assert_eq!(
-            plan[0].content,
-            b"token=abc missing= escaped=${LITERAL} defaulted=x"
+            plan[0].content.as_deref(),
+            Some(&b"token=abc missing= escaped=${LITERAL} defaulted=x"[..])
         );
     }
 
     #[test]
     fn interpolate_should_treat_missing_env_file_as_empty() {
-        let (root, labels) = stack_fixture(&[(
+        let (_root, labels) = stack_fixture(&[(
             "compose.yaml",
             r"
 configs:
@@ -1010,8 +1491,8 @@ services:
       - appconf
 ",
         )]);
-        let plan = plan_with(&root, &labels);
-        assert_eq!(plan[0].content, b"-${LIT}");
+        let plan = plan_with(&labels);
+        assert_eq!(plan[0].content.as_deref(), Some(&b"-${LIT}"[..]));
     }
 
     #[test]
@@ -1030,7 +1511,7 @@ services:
     }
 
     #[test]
-    fn paths_should_fail_closed_on_parent_dir_in_config_files_rel() {
+    fn resolve_should_fail_closed_when_no_compose_is_findable() {
         let root = TempDir::new().expect("tempdir");
         let wd = root.path().join(PROJECT);
         std::fs::create_dir_all(&wd).expect("wd");
@@ -1045,16 +1526,16 @@ services:
             ),
             (LABEL_COMPOSE_PROJECT.to_string(), PROJECT.to_string()),
         ]);
-        let err = plan_inline_configs(&labels, SERVICE, Some(root.path())).unwrap_err();
+        let err = resolve_stack_compose(&labels).expect_err("sin compose");
         assert!(
-            matches!(err, ComposeConfigsError::FileOutsideWorkingDir { .. }),
-            "'..' en la parte relativa debe ser fail-closed: {err:?}"
+            matches!(err, ComposeConfigsError::StackNotResolved { .. }),
+            "{err:?}"
         );
     }
 
     #[test]
     fn paths_should_fail_closed_on_relative_target() {
-        let (root, labels) = stack_fixture(&[(
+        let (_root, labels) = stack_fixture(&[(
             "compose.yaml",
             r"
 configs:
@@ -1068,7 +1549,7 @@ services:
         target: ../etc/passwd
 ",
         )]);
-        let err = plan_inline_configs(&labels, SERVICE, Some(root.path())).unwrap_err();
+        let err = plan_err(&labels);
         assert!(
             matches!(err, ComposeConfigsError::InvalidTarget { .. }),
             "'..' en el target debe ser fail-closed: {err:?}"
@@ -1077,7 +1558,7 @@ services:
 
     #[test]
     fn paths_should_fail_closed_on_invalid_mode_uid_gid() {
-        let (root, labels) = stack_fixture(&[(
+        let (_root, labels) = stack_fixture(&[(
             "compose.yaml",
             r"
 configs:
@@ -1091,13 +1572,13 @@ services:
         mode: 'no-es-modo'
 ",
         )]);
-        let err = plan_inline_configs(&labels, SERVICE, Some(root.path())).unwrap_err();
+        let err = plan_err(&labels);
         assert!(matches!(err, ComposeConfigsError::Parse { .. }), "{err:?}");
     }
 
     #[test]
     fn paths_should_fail_closed_on_non_string_content() {
-        let (root, labels) = stack_fixture(&[(
+        let (_root, labels) = stack_fixture(&[(
             "compose.yaml",
             r"
 configs:
@@ -1110,13 +1591,13 @@ services:
       - appconf
 ",
         )]);
-        let err = plan_inline_configs(&labels, SERVICE, Some(root.path())).unwrap_err();
+        let err = plan_err(&labels);
         assert!(matches!(err, ComposeConfigsError::Parse { .. }), "{err:?}");
     }
 
     #[test]
     fn paths_should_fail_closed_on_duplicated_targets() {
-        let (root, labels) = stack_fixture(&[(
+        let (_root, labels) = stack_fixture(&[(
             "compose.yaml",
             r"
 configs:
@@ -1134,7 +1615,7 @@ services:
         target: /a.txt
 ",
         )]);
-        let err = plan_inline_configs(&labels, SERVICE, Some(root.path())).unwrap_err();
+        let err = plan_err(&labels);
         assert!(matches!(err, ComposeConfigsError::Parse { .. }), "{err:?}");
     }
 
@@ -1142,7 +1623,7 @@ services:
 
     #[test]
     fn paths_should_resolve_working_dir_into_stacks_dir() {
-        let (root, labels) = stack_fixture(&[(
+        let (_root, labels) = stack_fixture(&[(
             "compose.yaml",
             r"
 configs:
@@ -1156,43 +1637,18 @@ services:
         target: /etc/vector/vector.yaml
 ",
         )]);
-        let plan = plan_with(&root, &labels);
+        let plan = plan_with(&labels);
         // Se leyó <stacks_dir>/proj/compose.yaml (el fichero escrito en el
         // working_dir host), lo que prueba la resolución host→contenedor.
-        assert_eq!(plan[0].content, b"resuelto");
+        assert_eq!(plan[0].content.as_deref(), Some(&b"resuelto"[..]));
         assert_eq!(plan[0].target, PathBuf::from("/etc/vector/vector.yaml"));
     }
 
     #[test]
-    fn paths_should_fail_closed_when_config_file_is_outside_working_dir() {
-        let root = TempDir::new().expect("tempdir");
-        let wd = root.path().join(PROJECT);
-        std::fs::create_dir_all(&wd).expect("wd");
-        let outside = root.path().join("fuera.yaml");
-        std::fs::write(&outside, "configs: {}\n").expect("escribir");
-        let labels = HashMap::from([
-            (
-                LABEL_COMPOSE_CONFIG_FILES.to_string(),
-                outside.display().to_string(),
-            ),
-            (
-                LABEL_COMPOSE_WORKING_DIR.to_string(),
-                wd.display().to_string(),
-            ),
-            (LABEL_COMPOSE_PROJECT.to_string(), PROJECT.to_string()),
-        ]);
-        let err = plan_inline_configs(&labels, SERVICE, Some(root.path())).unwrap_err();
-        assert!(
-            matches!(err, ComposeConfigsError::FileOutsideWorkingDir { .. }),
-            "{err:?}"
-        );
-    }
-
-    #[test]
     fn paths_should_merge_multiple_files_last_wins() {
-        let (root, labels) = stack_fixture(&[
+        let (_root, labels) = stack_fixture(&[
             (
-                "a.yaml",
+                "compose.yaml",
                 r"
 configs:
   shared:
@@ -1221,14 +1677,18 @@ services:
             ),
         ]);
         // El label de config_files ya contiene "a.yaml,b.yaml".
-        let plan = plan_with(&root, &labels);
+        let plan = plan_with(&labels);
         assert_eq!(plan.len(), 1);
-        assert_eq!(plan[0].content, b"de-b", "last-wins entre ficheros");
+        assert_eq!(
+            plan[0].content.as_deref(),
+            Some(&b"de-b"[..]),
+            "last-wins entre ficheros"
+        );
     }
 
     #[test]
     fn paths_should_merge_service_configs_by_source_last_wins() {
-        let (root, labels) = stack_fixture(&[(
+        let (_root, labels) = stack_fixture(&[(
             "compose.yaml",
             r"
 configs:
@@ -1246,21 +1706,21 @@ services:
         target: /b.txt
 ",
         )]);
-        let plan = plan_with(&root, &labels);
+        let plan = plan_with(&labels);
         assert_eq!(plan.len(), 1, "misma source → last-wins");
         assert_eq!(plan[0].target, PathBuf::from("/b.txt"));
     }
 
     #[test]
     fn paths_should_fail_closed_on_unparsable_compose() {
-        let (root, labels) = stack_fixture(&[("compose.yaml", ":\n  - [roto")]);
-        let err = plan_inline_configs(&labels, SERVICE, Some(root.path())).unwrap_err();
+        let (_root, labels) = stack_fixture(&[("compose.yaml", ":\n  - [roto")]);
+        let err = plan_err(&labels);
         assert!(matches!(err, ComposeConfigsError::Parse { .. }), "{err:?}");
     }
 
     #[test]
     fn paths_should_fail_closed_on_missing_config_def() {
-        let (root, labels) = stack_fixture(&[(
+        let (_root, labels) = stack_fixture(&[(
             "compose.yaml",
             r"
 services:
@@ -1270,7 +1730,7 @@ services:
       - fantasma
 ",
         )]);
-        let err = plan_inline_configs(&labels, SERVICE, Some(root.path())).unwrap_err();
+        let err = plan_err(&labels);
         assert!(
             matches!(err, ComposeConfigsError::MissingConfigDef { .. }),
             "{err:?}"

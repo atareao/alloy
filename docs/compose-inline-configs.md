@@ -15,162 +15,173 @@ recreación por spec-copy del inspect los pierde. El upgrade de
 docker-compose-plugin 5.0.1 → 5.8.0 (22 nov, co1) cambió el mecanismo de
 inyección y disparó el incidente.
 
+## Evolución #229 — resolución dinámica + contenido desde el contenedor
+
+El mecanismo de #222 asumía un **único** root `ALLOY_COMPOSE_STACKS_DIR` y
+`join(stacks_dir, project, rel(working_dir))`. En `co1` no se cumple: los stacks
+viven en varios roots (`/opt/stacks`, `/home/lorenzo/docker/dockge/stacks`,
+`/home/lorenzo/docker/webs`, `/home/lorenzo/docker/traefik`) y algunos labels
+están obsoletos (`continuwuation`/project `matrix` declara
+`/opt/stacks/matrix/compose.yaml`, que no existe). #229 sustituye ese modelo:
+
+1. **Resolución por labels de compose**, sin variables de entorno ni label
+   propio: (1) `working_dir` si el directorio existe y contiene un compose
+   reconocible; (2) directorio padre de la primera entrada de `config_files` si
+   contiene un compose. Detección en orden: `compose.yaml`, `compose.yml`,
+   `docker-compose.yaml`, `docker-compose.yml`.
+2. **Manifest de targets cacheado por proyecto** en SQLite: si el compose es
+   localizable se recomputa y hace upsert; si no, se usa el cache (no
+   fail-closed por ruta perdida). El contenido NO se cachea.
+3. **Contenido desde el contenedor en marcha**: los `configs:` inline no son
+   bind mounts (compose los inyecta en el rootfs). El contenedor antiguo es la
+   fuente autoritativa: cada target se descarga vía archive API
+   (`download_from_container`) con su `mode`/`uid`/`gid` reales y se sube al
+   nuevo antes del `start`. Fallback: interpolar el `content:` del compose con
+   el `.env` del stack (comportamiento #222).
+4. **Metadatos reales**: se usa el `mode` del fichero descargado, no el
+   `mode:` del compose (corrige la divergencia `0444` declarado vs `644` real).
+
 ## Ficheros implicados
 
-- `backend/src/updates/compose_configs.rs` — módulo nuevo (núcleo puro,
-  testeable sin daemon):
-  - `plan_inline_configs(labels, service, stacks_dir) -> Result<Vec<InlineConfigFile>, ComposeConfigsError>`
+- `backend/src/updates/compose_configs.rs` — núcleo puro, testeable sin daemon:
+  - `resolve_stack_compose(labels) -> Result<Option<ResolvedCompose>, ComposeConfigsError>`
+  - `plan_inline_configs(labels, service, resolved, cached) -> Result<Vec<InlineConfigFile>, ComposeConfigsError>`
+  - `manifest_from_plan(plan)` / `parse_manifest(json)`
   - `interpolate(content, env)` (semántica de interpolación de compose)
   - `build_tar(files)` (tarball: dirs padre a 0755 + ficheros con `mode`/`uid`/`gid`)
-- `backend/src/updates/engine.rs` — trait `RecreateEngine` (inyección del
-  engine para tests unitarios sin daemon) + impl sobre `bollard::Docker`
-  (incluye `upload_to_container` = `PUT /containers/{id}/archive`).
-- `backend/src/updates/handlers.rs` — `recreate_container` genérico sobre
-  `E: RecreateEngine` con el hook **5.b** entre `create` y `start`
-  (`materialize_inline_configs`); threading de `stacks_dir` por
-  `apply_with_guard` / `run_start_guard` / `rollback_to_digest` /
-  `apply_single_policy` / `check_and_apply_all` / `apply_policies_background`.
-- `backend/src/stacks.rs` — `update_stack_h` extrae `State<Option<PathBuf>>`.
-- `backend/src/workers/scheduler.rs` — `update_check_worker` recibe
-  `compose_stacks_dir: Option<PathBuf>`.
-- `backend/src/state.rs` — campo `AppState.compose_stacks_dir` +
-  `FromRef` para `Option<PathBuf>`.
-- `backend/src/main.rs` — lectura de `ALLOY_COMPOSE_STACKS_DIR`.
-- `backend/src/models.rs` — constantes `LABEL_COMPOSE_CONFIG_FILES` y
-  `LABEL_COMPOSE_WORKING_DIR`.
-- `backend/Cargo.toml` — deps `tar = "0.4"` y `bytes = "1"`.
-- `backend/src/test_support.rs` — `ensure_fixture_image` pública;
-  `test_app_state` con `compose_stacks_dir: None`.
+- `backend/src/updates/engine.rs` — trait `RecreateEngine` (fake-friendly):
+  `upload_archive` y `download_from_container`; impl sobre `bollard::Docker`
+  (archive API `GET`/`PUT /containers/{id}/archive`).
+- `backend/src/updates/handlers.rs` — `recreate_container` genérico con el hook
+  **5.b** entre `create` y `start` (`materialize_inline_configs`): resuelve el
+  stack, lee el manifest cacheado como fallback, descarga cada target del
+  contenedor antiguo (renombrado a backup), sube el tarball al nuevo y refresca
+  el cache. Threading de `Option<&DbPool>` por `apply_with_guard` /
+  `run_start_guard` / `rollback_to_digest`.
+- `backend/src/db.rs` — tabla `compose_config_manifests(project PK, dir,
+  targets_json, updated_at)` + helpers `get/upsert/delete_compose_manifest`.
+- `backend/src/stacks.rs` — `update_stack_h` pasa el pool a `apply_with_guard`.
+- `backend/src/workers/scheduler.rs` — `update_check_worker` pasa el pool.
+- `backend/src/models.rs` — constantes `LABEL_COMPOSE_*`.
+- `backend/src/test_support.rs` — fixtures de daemon para tests `#[ignore]`.
 
 ## Cómo funciona
 
-Flujo de `recreate_container` (el único mecanismo de recreación: sirve al
-update hacia `repo:tag` y al rollback por digest):
+Flujo de `recreate_container` (único mecanismo de recreación: update hacia
+`repo:tag` y rollback por digest):
 
 ```
 1 stop → 2 rename backup → 3 inspect → 4 spec-copy (image/host_config/networks)
 5 create (nuevo, parado)
-5.b [NUEVO] compose_configs::plan_inline_configs(inspect.labels, service, stacks_dir)
-      → plan vacío (no-compose o sin inline): no-op, flujo idéntico al actual
-      → plan no vacío: build_tar → upload_to_container(cid, "/", tarball)
-      → cualquier error ⇒ remove nuevo + rename backup→nombre + start original
-        + Err (queda en update_history como fallo)   [fail-closed]
+5.b compose_configs::resolve_stack_compose(inspect.labels)
+      → Ok(Some(resolved)): plan desde el compose (+ upsert del manifest)
+      → Err: plan desde el manifest cacheado del project (si existe)
+             sin compose ni cache ⇒ fail-closed
+    para cada target: download_from_container(backup, target) → contenido+metadatos reales
+                      si falla → content: interpolado del compose
+                      si tampoco ⇒ fail-closed
+    build_tar → upload_to_container(nuevo, "/", tarball)
 6 start → 7 remove backup
 ```
 
-**Detección:** labels `com.docker.compose.project.config_files`,
-`com.docker.compose.project.working_dir`, `com.docker.compose.project` y
-`com.docker.compose.service`. `config_files` va separado por comas (tolera
-también `:`).
+**Detección de stack:** `working_dir` (si el dir existe y contiene compose) y,
+en su defecto, el padre de la primera entrada de `config_files` (separadas por
+coma; `:` es legal en POSIX y no separa). Un label obsoleto se corrige
+redeployando el stack (reescribe los labels) o con el cache ya sembrado.
 
-**Parseo y merge:** `serde_yaml`; sólo se consideran las configs top-level con
-`content:` inline (`file:` y `external: true` se ignoran — limitación
-documentada). Con varios ficheros: mapa top-level `configs` last-wins y
-`configs` del servicio fusionados por `source` last-wins (simplificación
-documentada del merge de compose).
+**Parseo y merge:** `serde_yaml`; sólo configs top-level con `content:` inline
+(`file:`/`external: true` se ignoran — limitación documentada). Precedencia de
+ficheros: primero se lee el `resolved.file` autodetectado y después, en orden,
+las entradas de `config_files` que existan; las entradas inexistentes se
+**ignoran** (no abortan). El merge es **last-wins**: mapa top-level `configs`
+last-wins y `configs` del servicio fusionados por `source` last-wins, es decir,
+una entrada posterior en `config_files` sobrescribe a la detección automática.
 
-**Interpolación** del `content:`, sólo con el `.env` del stack
-(`<stacks_dir>/<project>/.env`; ausente ⇒ mapa vacío): `$VAR`/`${VAR}` → valor
-o vacío; `${VAR:-def}`/`${VAR-def}`; `${VAR:?}`/`${VAR:?msg}` → error
-fail-closed; `$$` → `$` literal (por tanto `$${X}` produce el literal `${X}`).
-El entorno de alloy NO participa.
+**Interpolación** del `content:` (sólo fallback), con el `.env` del stack
+(`<dir del stack>/.env`; ausente ⇒ mapa vacío): `$VAR`/`${VAR}` → valor o
+vacío; `${VAR:-def}`/`${VAR-def}`; `${VAR:?}`/`${VAR:?msg}` → error fail-closed;
+`$$` → `$` literal. El entorno de alloy NO participa.
 
-**Materialización:** un solo tarball extraído en `/` con entradas de
-directorio (0755, root) para todos los ancestros de cada `target` y el fichero
-con su `mode` (por defecto `0400`), `uid` y `gid` (por defecto 0).
+**Materialización:** un tarball extraído en `/` con dirs ancestro (0755, root) y
+cada fichero con el `mode`/`uid`/`gid` reales descargados del contenedor (o los
+del compose si hubo que interpolar).
 
-**Fail-closed:** cualquier error de plan (label ausente, `config_files` fuera
-de `working_dir`, compose ilegible/no resoluble, config referenciada
-inexistente, error de interpolación) o de upload aborta la recreación ANTES de
-arrancar el contenedor nuevo, restaura el backup y devuelve `Err`.
+**Fail-closed:** se aborta antes de arrancar el nuevo contenedor (eliminar el
+nuevo, restaurar el backup con su nombre y arrancarlo; `Err` en
+`update_history`) **sólo** si: no hay compose localizable **ni** manifest
+cacheado; algún target no obtiene contenido (ni descarga ni interpolación); o
+falla el upload. Un label obsoleto o `compose.yml` ya no son motivo de aborto
+mientras la resolución o el cache funcionen.
 
 ## Variables / configuración
 
-- `ALLOY_COMPOSE_STACKS_DIR` (opcional, env — no va en el struct `Settings` de
-  la BD): raíz de los stacks de Dockge montada read-only dentro del contenedor
-  de alloy. Resolución: `<stacks_dir>/<project label>/<ruta relativa a
-  working_dir>`.
+**Ninguna.** No se usan `ALLOY_COMPOSE_STACKS_DIR` ni `ALLOY_COMPOSE_PATHS` ni
+el label `alloy.compose.path`. La resolución depende exclusivamente de los
+labels de compose del contenedor y de los roots montados al mismo path (ver
+despliegue).
 
 ## Cómo habilitar / desplegar (co1, repo infra)
 
-En el stack de alloy @ co1 (Dockge, repo infra — fuera de este repo):
+Montar los roots reales de stacks en alloy **read-only y al mismo path** que en
+el host, para que los paths de los labels sean válidos sin remapeo:
 
 ```yaml
 volumes:
-  - /home/lorenzo/docker/dockge/stacks:/stacks:ro
-environment:
-  ALLOY_COMPOSE_STACKS_DIR=/stacks
+  - /opt/stacks:/opt/stacks:ro
+  - /home/lorenzo/docker:/home/lorenzo/docker:ro
 ```
 
-Sin esa configuración, los contenedores de compose con `configs:` inline
-fallarán la actualización (fail-closed, sin pérdida de config) — sustituye a la
-mitigación temporal `action=none` en sus update_policies. Stacks afectados en
-co1: `vector`, `quantum`, `matrix`, `hookbridge`.
+Con eso, `ledld_mariadb`, `lc_mariadb`, `mp_mariadb` y `zennotes` se resuelven
+solos. **`matrix` (`continuwuation`) requiere un redeploy único** del stack para
+reescribir su label obsoleto (`/opt/stacks/matrix/compose.yaml` →
+`/home/lorenzo/docker/dockge/stacks/matrix/compose.yaml`); a partir de ahí el
+manifest cacheado cubre recreaciones futuras. Mientras no se redeploye, usa el
+cache si ya se sembró; si no, fail-closed (sin pérdida de config).
 
 ## Decisiones
 
-1. **Fail-closed sobre la presencia de labels compose:** si hay
-   `config_files` y `ALLOY_COMPOSE_STACKS_DIR` no está configurada, la
-   recreación aborta aunque no podamos *descartar* la existencia de configs
-   inline (requeriría leer el compose, imposible sin la raíz de stacks).
-   Preferible un update que falla a uno que arranca sin su config
-   (crash-loop de #222). Los contenedores sin labels compose siguen
-   idénticos al flujo actual.
-2. **`.env` del stack como única fuente** de interpolación: el entorno de
-   alloy no es el entorno del stack; no se mezclan fuentes.
-3. **Merge multi-file simplificado** (last-wins): no cubre todas las reglas de
-   merge de compose (suficiente para los stacks reales de co1; simplificación
-   documentada).
-4. **`file:` / `external: true` fuera de scope:** se saltan del plan sin
-   abortar (el comportamiento actual para esos ficheros no cambia); una config
-   *referenciada* pero inexistente en el compose sí aborta (estado sospechoso).
-5. **`$${X}` → `${X}` literal** (semántica de compose): el spec dice "$$ → $
-   literal"; por tanto `$${LITERAL}` produce el texto `${LITERAL}` y NO un
-   escape doble.
-6. **Tarball único extraído en `/`** con dirs ancestro a 0755: garantiza que
-   los dirs padre del `target` existan en el contenedor nuevo sin depender de
-   que el path de extracción pre-exista.
-7. **Threading por parámetro** (`stacks_dir: Option<&Path>`) y no por `Settings`:
-   es config de despliegue (mount), no estado editable desde la UI.
+1. **Resolución por labels, no por configuración:** los paths de los labels son
+   la única fuente fiable de dónde vive el stack; montar los roots al mismo
+   path elimina el remapeo y la variable de entorno. Sin label propio nuevo.
+2. **Cache de targets, no de contenido:** los targets son estables y caros de
+   redescubrir si el compose desaparece; el contenido debe venir siempre del
+   contenedor (autoritativo) para reflejar mutaciones en runtime.
+3. **Contenido del contenedor sobre el compose:** los `configs:` inline se
+   inyectan en el rootfs; el fichero real (y su modo) es la verdad. Un fallo de
+   BD al cachear no aborta la recreación (best-effort).
+4. **`.env` del stack como única fuente** de interpolación (sólo fallback).
+5. **Merge multi-file simplificado** (last-wins), suficiente para los stacks
+   reales; simplificación documentada.
+6. **`file:` / `external: true` fuera de scope:** se saltan sin abortar; una
+   config referenciada pero inexistente sí aborta.
+7. **Tarball único extraído en `/`** con dirs ancestro a 0755.
 
 ## Tests
 
-- Unitarios (`cargo test compose_configs`): detección (short/long syntax,
-  `file:`/`external` fuera, labels ausentes), interpolación (defaults,
-  escapes, `:?` fail, `.env` ausente), rutas (resolución host→contenedor,
-  fuera de `working_dir`, multi-file merge), fail-closed sin `stacks_dir`.
-- Unitario con fake engine: fail-closed de `recreate_container` restaura el
-  backup en el orden exacto (`remove` nuevo → `rename` backup → `start`
-  original) vía el trait `RecreateEngine`.
-- Integración `#[ignore]` con daemon (`cargo test -- --ignored
-  integration_recreate`): recreación deja `/etc/vector/vector.yaml`
-  materializado (contenido interpolado, modo 0400, dir padre presente) y
-  fail-closed sin `stacks_dir` con el original corriendo tras el rollback.
+- Unitarios (`cargo test compose_configs`): resolvedor (sin labels, working_dir,
+  padre de config_files, `compose.yml`, label obsoleto), plan desde cache,
+  interpolación, merge multi-file, targets inválidos/duplicados.
+- Unitarios db (`cargo test compose_manifest`): upsert/get/delete y refresco.
+- Unitarios con fake engine (`cargo test materialize_should`): descarga gana con
+  modo real (644 vs 0444), fallback a interpolación, refresco de cache, uso del
+  cache con compose ausente, fail-closed sin contenido.
+- Integración `#[ignore]` con daemon: fichero preservado desde el contenedor
+  antiguo (contenido y modo real), label obsoleto + manifest cacheado, y
+  fail-closed sólo sin compose ni cache.
 
 ## Limitaciones documentadas (fail-closed y gaps)
 
-- **Sintaxis de interpolación no soportada** (fail-closed explícito con
-  `ComposeConfigsError::Interpolation`):
-  - `${VAR?err}` (error obligatorio **sin** `:`, variante de compose 2.x) —
-    usar `${VAR:?err}`.
-  - Defaults con `$` anidado (`${A:-${B}}`, `${A-x$y}`) — no se expanden y
-    abortan en vez de emitir texto interpolado incorrecto.
-- **Entradas de directorio del tarball**: los dirs ancestro se crean a 0755
-  root; para dirs que YA existen en el rootfs del contenedor la extracción
-  re-aplica esos metadatos. En imágenes base los dirs comunes (`/etc`, `/var`,
-  …) ya son 0755 root, así que el efecto práctico es nulo, pero es una
-  limitación a tener en cuenta para stacks con dirs padre con permisos
-  distintos.
+- **Sintaxis de interpolación no soportada** (fail-closed explícito):
+  `${VAR?err}` sin `:` (usar `${VAR:?err}`) y defaults con `$` anidado.
+- **Dirs ancestro del tarball** se re-aplican a 0755 root; efecto nulo en
+  imágenes base, a tener en cuenta con permisos distintos.
 - **I/O síncrono** (`std::fs`) al leer compose/`.env` y construir el tarball
-  dentro de contexto async: ficheros pequeños, tolerable; migrar a `tokio::fs`
-  como mejora futura si algún stack tiene compose muy grandes.
+  dentro de contexto async: ficheros pequeños, tolerable.
+- **Redeploy manual de labels obsoletos**: no hay auto-reparación; el cache
+  cubre las recreaciones posteriores.
 
-## Follow-ups (issue #222, fuera de scope aquí)
+## Follow-ups
 
-- `default_rollback_on_failure=true` (activar la guarda por defecto; evita el
-  "✅ attempts=0" en falso observado en #222, defecto D2).
-- Semántica `FailedStopped` (no parar el contenedor si la imagen anterior
-  tampoco arranca sano).
-- Observabilidad de acciones de update en `docker logs alloy`.
-- Marca de "configs inline preservadas" en historia/alertas.
-- Soporte de configs `file:`/`external` (hoy quedan como antes del fix).
+- Auto-reparación de labels obsoletos (sin redeploy).
+- `default_rollback_on_failure=true` (issue #222).
+- Soporte de configs `file:`/`external`.

@@ -148,10 +148,6 @@ pub struct AppState {
     pub tx: broadcast::Sender<StateEvent>,
     pub oidc_states: OidcStates,
     pub oidc_metadata: Option<OidcMetadata>,
-    /// Raíz de los stacks de Dockge montada read-only dentro del contenedor
-    /// de alloy (`ALLOY_COMPOSE_STACKS_DIR`). `None` = fail-closed para los
-    /// contenedores compose con `configs:` inline (issue #222).
-    pub compose_stacks_dir: Option<std::path::PathBuf>,
     pub jwt_validator: JwtValidator,
     pub update_history: Arc<Mutex<Vec<UpdateHistoryEntry>>>,
     pub update_policies: Arc<Mutex<Vec<UpdatePolicy>>>,
@@ -259,12 +255,6 @@ impl axum::extract::FromRef<AppState> for OidcStates {
 impl axum::extract::FromRef<AppState> for Option<OidcMetadata> {
     fn from_ref(state: &AppState) -> Self {
         state.oidc_metadata.clone()
-    }
-}
-
-impl axum::extract::FromRef<AppState> for Option<std::path::PathBuf> {
-    fn from_ref(state: &AppState) -> Self {
-        state.compose_stacks_dir.clone()
     }
 }
 

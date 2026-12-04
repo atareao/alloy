@@ -392,7 +392,6 @@ pub fn test_app_state(config: Config, db: DbPool) -> AppState {
         tx: broadcast::channel(8).0,
         oidc_states: Arc::new(Mutex::new(HashMap::new())),
         oidc_metadata: None,
-        compose_stacks_dir: None,
         jwt_validator: JwtValidator::new("http://localhost", "test-client"),
         update_history: Arc::new(Mutex::new(Vec::new())),
         update_policies: Arc::new(Mutex::new(Vec::new())),
