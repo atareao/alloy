@@ -47,6 +47,31 @@ pub const COMPOSE_FILE_NAMES: [&str; 4] = [
     "docker-compose.yml",
 ];
 
+/// Causa concreta del fallo de resolución de un stack compose
+/// (change `compose-configs-diagnostic`, issue #232).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StackResolveCause {
+    /// El directorio del label no existe dentro del contenedor (label obsoleto
+    /// o root no montado: el mensaje presenta ambas posibilidades).
+    DirectoryMissing,
+    /// El directorio existe pero no contiene un compose reconocible.
+    NoComposeFile,
+    /// La entrada de `config_files` no tiene directorio padre utilizable.
+    NoParent,
+}
+
+/// Resumen de resolución sobre un conjunto de contenedores (diagnóstico de
+/// arranque, sin daemon).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnresolvedSummary {
+    /// Contenedores con labels de compose inspeccionados.
+    pub compose_containers: usize,
+    /// Cuántos de ellos no resuelven su compose.
+    pub unresolved: usize,
+    /// Hasta 3 prefijos distintos de labels no resueltos (para el WARN).
+    pub sample_prefixes: Vec<String>,
+}
+
 /// Stack compose resuelto a partir de los labels del contenedor (issue #229).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedCompose {
@@ -107,17 +132,15 @@ pub struct MaterializedFile {
 #[derive(Debug, thiserror::Error)]
 pub enum ComposeConfigsError {
     /// No se pudo localizar dinámicamente el compose del stack (labels
-    /// obsoletos o fichero movido) y no hay manifest cacheado.
-    #[error(
-        "no se pudo localizar el compose del stack '{project}': {tried}. \
-         Redeploya el stack para reescribir sus labels de compose o siembra un \
-         manifest cacheado"
-    )]
+    /// obsoletos, root no montado o fichero movido) y no hay manifest cacheado.
+    #[error("{}", stack_not_resolved_message(project, tried, cause))]
     StackNotResolved {
         /// Proyecto compose (o cadena vacía si falta el label).
         project: String,
         /// Detalle de las rutas probadas y por qué fallaron.
         tried: String,
+        /// Causa concreta del fallo (dirige el diagnóstico accionable).
+        cause: StackResolveCause,
     },
     /// Hay labels compose pero ni compose localizable ni manifest cacheado.
     #[error(
@@ -214,6 +237,14 @@ struct ServiceConfigEntry {
 ///    `com.docker.compose.project.config_files`, si contiene un compose.
 ///
 /// `Ok(None)` si el contenedor no tiene labels de compose.
+///
+/// Cuando no resuelve, la causa sigue esta precedencia:
+/// 1. `NoComposeFile` si algún directorio evaluado existía pero no contenía un
+///    compose (el problema es el fichero, aunque otro candidato faltara);
+/// 2. `DirectoryMissing` si ningún directorio evaluado existía (label obsoleto o
+///    root no montado);
+/// 3. `NoParent` si no hubo ni directorio que evaluar (entrada de
+///    `config_files` sin padre o `config_files` sin entradas utilizables).
 pub fn resolve_stack_compose(
     labels: &HashMap<String, String>,
 ) -> Result<Option<ResolvedCompose>, ComposeConfigsError> {
@@ -230,6 +261,9 @@ pub fn resolve_stack_compose(
     }
 
     let mut tried = Vec::new();
+    let mut saw_missing_dir = false;
+    let mut saw_dir_without_compose = false;
+    let mut saw_no_parent = false;
 
     // 1. working_dir.
     if let Some(wd) = working_dir {
@@ -242,16 +276,18 @@ pub fn resolve_stack_compose(
                     file,
                 }));
             }
+            saw_dir_without_compose = true;
             tried.push(format!("{wd}: sin compose reconocible"));
         } else {
+            saw_missing_dir = true;
             tried.push(format!("{wd}: directorio inexistente"));
         }
     }
 
     // 2. directorio padre de la primera entrada de config_files.
     if let Some(entries) = config_files {
-        if let Some(entry) = entries.split(',').map(str::trim).find(|e| !e.is_empty()) {
-            match Path::new(entry).parent() {
+        match entries.split(',').map(str::trim).find(|e| !e.is_empty()) {
+            Some(entry) => match Path::new(entry).parent() {
                 Some(parent) if !parent.as_os_str().is_empty() => {
                     if parent.is_dir() {
                         if let Some(file) = find_compose_file(parent) {
@@ -261,15 +297,44 @@ pub fn resolve_stack_compose(
                                 file,
                             }));
                         }
+                        saw_dir_without_compose = true;
                         tried.push(format!("{entry}: dir padre sin compose reconocible"));
                     } else {
+                        saw_missing_dir = true;
                         tried.push(format!("{entry}: directorio padre inexistente"));
                     }
                 }
-                _ => tried.push(format!("{entry}: sin directorio padre")),
+                _ => {
+                    saw_no_parent = true;
+                    tried.push(format!("{entry}: sin directorio padre"));
+                }
+            },
+            None => {
+                // `config_files` no vacío tras trim pero sin ninguna entrada
+                // utilizable (p. ej. `","` o `" , "`): no hay entrada de la
+                // que derivar un directorio padre.
+                saw_no_parent = true;
+                tried.push(format!("{entries}: sin entrada utilizable"));
             }
         }
     }
+
+    // Precedencia: si algún directorio existía (aunque sin compose) el problema
+    // es de fichero; si ninguno existía, el label apunta fuera del contenedor;
+    // y si no hubo ni directorio que comprobar, la entrada no tenía padre.
+    let cause = if saw_dir_without_compose {
+        StackResolveCause::NoComposeFile
+    } else if saw_missing_dir {
+        StackResolveCause::DirectoryMissing
+    } else if saw_no_parent {
+        StackResolveCause::NoParent
+    } else {
+        // Defensivo: sin labels se devolvió `Ok(None)` y cada intento fija al
+        // menos una flag, así que hoy es inalcanzable; si se añadiera un camino
+        // nuevo sin flag, un diagnóstico genérico (dir ausente) es preferible a
+        // un `panic!`.
+        StackResolveCause::DirectoryMissing
+    };
 
     Err(ComposeConfigsError::StackNotResolved {
         project: labels
@@ -277,7 +342,140 @@ pub fn resolve_stack_compose(
             .cloned()
             .unwrap_or_default(),
         tried: tried.join("; "),
+        cause,
     })
+}
+
+/// Mensaje accionable de [`ComposeConfigsError::StackNotResolved`] según la
+/// causa (issue #232).
+///
+/// - `DirectoryMissing`: presenta **las dos** causas posibles (label obsoleto o
+///   root no montado) y cómo distinguirlas; el redeploy no es la única acción.
+/// - `NoComposeFile`: lista los nombres probados y no menciona montajes.
+/// - `NoParent`: identifica la entrada de `config_files` que falló.
+fn stack_not_resolved_message(project: &str, tried: &str, cause: &StackResolveCause) -> String {
+    match cause {
+        StackResolveCause::DirectoryMissing => format!(
+            "no se pudo localizar el compose del stack '{project}': el directorio del label \
+             no existe dentro del contenedor de alloy ({tried}). Causas posibles: (1) label \
+             obsoleto: el path ya no existe en el host; (2) root no montado: el path existe en \
+             el host pero no está montado en el contenedor de alloy. Para distinguirlas, \
+             comprueba los mounts del contenedor (`docker inspect alloy` → Mounts) y la \
+             existencia del fichero desde dentro (`docker exec alloy test -e <path>`). Si el \
+             label es realmente obsoleto, redeploya el stack para reescribir sus labels de \
+             compose o siembra un manifest cacheado"
+        ),
+        StackResolveCause::NoComposeFile => format!(
+            "no se pudo localizar el compose del stack '{project}': el directorio existe dentro \
+             del contenedor pero no contiene ninguno de los nombres probados ({tried}). \
+             Nombres probados: {}. Redeploya el stack para reescribir sus labels de compose o \
+             siembra un manifest cacheado",
+            COMPOSE_FILE_NAMES.join(", ")
+        ),
+        StackResolveCause::NoParent => format!(
+            "no se pudo localizar el compose del stack '{project}': una entrada de \
+             'com.docker.compose.project.config_files' no tiene directorio padre utilizable \
+             ({tried}). Cada entrada del label debe ser un path absoluto con directorio padre; \
+             redeploya el stack para reescribir sus labels de compose o siembra un manifest \
+             cacheado"
+        ),
+    }
+}
+
+/// Resumen puro (sin daemon) de cuántos contenedores compose resuelven su
+/// compose, para el diagnóstico de arranque (issue #232).
+///
+/// Un label set sin labels de compose (`Ok(None)`) no cuenta como contenedor
+/// compose. Los prefijos de muestra son el directorio padre del directorio de
+/// stack del label (el root de stacks esperado), únicos y como máximo 3.
+///
+/// Cualquier `Err` cuenta como no resuelto, incluido `MissingLabel`: un
+/// contenedor cuyo compose **sí** se localiza pero al que le falta el label
+/// `com.docker.compose.project` también fallaría al recrear (no se puede
+/// cachear por proyecto), así que el WARN no debe leerse como «compose no
+/// encontrado» sino como «este contenedor no es recreable con seguridad».
+pub fn summarize_unresolved(labels: &[HashMap<String, String>]) -> UnresolvedSummary {
+    let mut compose_containers = 0;
+    let mut unresolved = 0;
+    let mut sample_prefixes: Vec<String> = Vec::new();
+    for set in labels {
+        match resolve_stack_compose(set) {
+            Ok(Some(_)) => compose_containers += 1,
+            Ok(None) => {}
+            Err(_) => {
+                // Incluye `MissingLabel` (compose localizable sin label de
+                // proyecto): la recreación también fallaría.
+                compose_containers += 1;
+                unresolved += 1;
+                if sample_prefixes.len() < 3 {
+                    if let Some(prefix) = unresolved_prefix(set) {
+                        if !sample_prefixes.contains(&prefix) {
+                            sample_prefixes.push(prefix);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    UnresolvedSummary {
+        compose_containers,
+        unresolved,
+        sample_prefixes,
+    }
+}
+
+/// Root de stacks esperado según los labels de un contenedor no resuelto: el
+/// directorio padre de su directorio de stack (`working_dir` o el padre de la
+/// primera entrada de `config_files`).
+fn unresolved_prefix(labels: &HashMap<String, String>) -> Option<String> {
+    let stack_dir = labels
+        .get(LABEL_COMPOSE_WORKING_DIR)
+        .map(String::as_str)
+        .filter(|v| !v.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            labels
+                .get(LABEL_COMPOSE_CONFIG_FILES)
+                .and_then(|entries| entries.split(',').map(str::trim).find(|e| !e.is_empty()))
+                .and_then(|entry| Path::new(entry).parent())
+                .map(Path::to_path_buf)
+                .filter(|p| !p.as_os_str().is_empty())
+        })?;
+    let prefix = stack_dir
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(&stack_dir);
+    Some(prefix.display().to_string())
+}
+
+/// Mensaje del `WARN` único de arranque, o `None` si no hay nada que avisar
+/// (todos resuelven o no hay contenedores compose).
+pub fn startup_unresolved_warning(summary: &UnresolvedSummary) -> Option<String> {
+    if summary.unresolved == 0 {
+        return None;
+    }
+    let prefixes = if summary.sample_prefixes.is_empty() {
+        "ninguno".to_string()
+    } else {
+        summary.sample_prefixes.join(", ")
+    };
+    Some(format!(
+        "stacks compose sin resolver al arrancar: {}/{} sin resolver; prefijos de label no \
+         resueltos: {prefixes}. Montajes esperados: cada root de stacks al mismo path que en el \
+         host y el remapeo de Dockge /home/lorenzo/docker/dockge/stacks:/opt/stacks:ro",
+        summary.unresolved, summary.compose_containers
+    ))
+}
+
+/// Diagnóstico de arranque: emite **un único** `WARN` si hay contenedores
+/// compose en marcha cuyo compose no es localizable. Recibe los label sets ya
+/// recolectados (sin daemon) y devuelve el resumen calculado.
+pub fn warn_unresolved_stacks(labels: &[HashMap<String, String>]) -> UnresolvedSummary {
+    let summary = summarize_unresolved(labels);
+    if let Some(message) = startup_unresolved_warning(&summary) {
+        tracing::warn!(target: "alloy::updates::compose_configs", "{message}");
+    }
+    summary
 }
 
 /// Primer fichero compose reconocible dentro de `dir`, probando
@@ -1735,5 +1933,321 @@ services:
             matches!(err, ComposeConfigsError::MissingConfigDef { .. }),
             "{err:?}"
         );
+    }
+
+    // ── Diagnóstico de resolución (change compose-configs-diagnostic) ──
+
+    /// Labels de un contenedor compose cuyo `working_dir` y `config_files`
+    /// apuntan a un directorio que no existe (dentro del contenedor de alloy).
+    fn missing_dir_labels(dir: &str, project: &str) -> HashMap<String, String> {
+        HashMap::from([
+            (LABEL_COMPOSE_WORKING_DIR.to_string(), dir.to_string()),
+            (
+                LABEL_COMPOSE_CONFIG_FILES.to_string(),
+                format!("{dir}/compose.yaml"),
+            ),
+            (LABEL_COMPOSE_PROJECT.to_string(), project.to_string()),
+            (LABEL_COMPOSE_SERVICE.to_string(), SERVICE.to_string()),
+        ])
+    }
+
+    /// Captura los logs emitidos durante `f` con el nivel mínimo indicado.
+    fn capture_logs<F: FnOnce()>(max: tracing::Level, f: F) -> String {
+        use std::io::Write;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Default)]
+        struct Buffer(Arc<Mutex<Vec<u8>>>);
+
+        impl Write for Buffer {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0
+                    .lock()
+                    .expect("buffer de log no envenenado")
+                    .extend_from_slice(buf);
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        impl<'a> tracing_subscriber::fmt::writer::MakeWriter<'a> for Buffer {
+            type Writer = Buffer;
+
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+
+        let buffer = Buffer::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(buffer.clone())
+            .with_max_level(max)
+            .finish();
+        tracing::subscriber::with_default(subscriber, f);
+        let bytes = buffer.0.lock().expect("buffer de log").clone();
+        String::from_utf8(bytes).expect("log en UTF-8")
+    }
+
+    #[test]
+    fn resolve_should_classify_directory_missing_when_label_dir_absent() {
+        let root = TempDir::new().expect("tempdir");
+        let dir = root.path().join("no-existe");
+        let labels = missing_dir_labels(&dir.display().to_string(), "matrix");
+        let err = resolve_stack_compose(&labels).expect_err("dir ausente");
+        match err {
+            ComposeConfigsError::StackNotResolved { cause, .. } => {
+                assert_eq!(cause, StackResolveCause::DirectoryMissing);
+            }
+            other => panic!("se esperaba StackNotResolved: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn resolve_should_classify_no_compose_file_when_dir_exists_without_compose() {
+        let root = TempDir::new().expect("tempdir");
+        let dir = root.path().join(PROJECT);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let labels = HashMap::from([
+            (
+                LABEL_COMPOSE_WORKING_DIR.to_string(),
+                dir.display().to_string(),
+            ),
+            (
+                LABEL_COMPOSE_CONFIG_FILES.to_string(),
+                dir.join("compose.yaml").display().to_string(),
+            ),
+            (LABEL_COMPOSE_PROJECT.to_string(), PROJECT.to_string()),
+        ]);
+        let err = resolve_stack_compose(&labels).expect_err("dir sin compose");
+        match err {
+            ComposeConfigsError::StackNotResolved { cause, .. } => {
+                assert_eq!(cause, StackResolveCause::NoComposeFile);
+            }
+            other => panic!("se esperaba StackNotResolved: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn resolve_should_classify_no_parent_when_config_files_entry_has_no_parent() {
+        let labels = HashMap::from([
+            (
+                LABEL_COMPOSE_CONFIG_FILES.to_string(),
+                "compose.yaml".to_string(),
+            ),
+            (LABEL_COMPOSE_PROJECT.to_string(), PROJECT.to_string()),
+        ]);
+        let err = resolve_stack_compose(&labels).expect_err("sin padre");
+        match err {
+            ComposeConfigsError::StackNotResolved { cause, .. } => {
+                assert_eq!(cause, StackResolveCause::NoParent);
+            }
+            other => panic!("se esperaba StackNotResolved: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn resolve_should_classify_no_parent_when_config_files_has_no_usable_entry() {
+        // `config_files` no vacío tras trim pero sin ninguna entrada utilizable:
+        // el fallo es de la entrada (sin padre), no del directorio del label.
+        let labels = HashMap::from([
+            (LABEL_COMPOSE_CONFIG_FILES.to_string(), ",".to_string()),
+            (LABEL_COMPOSE_PROJECT.to_string(), PROJECT.to_string()),
+        ]);
+        let err = resolve_stack_compose(&labels).expect_err("sin entrada utilizable");
+        match err {
+            ComposeConfigsError::StackNotResolved { cause, tried, .. } => {
+                assert_eq!(cause, StackResolveCause::NoParent);
+                assert!(
+                    !tried.is_empty(),
+                    "tried debe detallar el fallo, no quedar vacío"
+                );
+            }
+            other => panic!("se esperaba StackNotResolved: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn resolve_should_prefer_no_compose_file_over_missing_config_files_dir() {
+        // Precedencia de causas mixtas: un directorio evaluado sin compose pesa
+        // más que un directorio ausente, y `tried` recoge ambas comprobaciones.
+        let root = TempDir::new().expect("tempdir");
+        let wd = root.path().join(PROJECT);
+        std::fs::create_dir_all(&wd).expect("wd sin compose");
+        let missing = root.path().join("fuera").join("compose.yaml");
+        let labels = HashMap::from([
+            (
+                LABEL_COMPOSE_WORKING_DIR.to_string(),
+                wd.display().to_string(),
+            ),
+            (
+                LABEL_COMPOSE_CONFIG_FILES.to_string(),
+                missing.display().to_string(),
+            ),
+            (LABEL_COMPOSE_PROJECT.to_string(), PROJECT.to_string()),
+        ]);
+        let err = resolve_stack_compose(&labels).expect_err("causas mixtas");
+        match err {
+            ComposeConfigsError::StackNotResolved { cause, tried, .. } => {
+                assert_eq!(cause, StackResolveCause::NoComposeFile);
+                assert!(
+                    tried.contains(&wd.display().to_string()),
+                    "tried debe recoger el working_dir evaluado: {tried}"
+                );
+                assert!(
+                    tried.contains(&missing.display().to_string()),
+                    "tried debe recoger el config_files evaluado: {tried}"
+                );
+            }
+            other => panic!("se esperaba StackNotResolved: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn display_directory_missing_should_name_both_causes_and_checks() {
+        let err = ComposeConfigsError::StackNotResolved {
+            project: "matrix".to_string(),
+            tried: "/opt/stacks/matrix: directorio inexistente".to_string(),
+            cause: StackResolveCause::DirectoryMissing,
+        };
+        let msg = err.to_string();
+        assert!(msg.contains("label obsoleto"), "causa 1: {msg}");
+        assert!(msg.contains("no montado"), "causa 2: {msg}");
+        assert!(
+            msg.contains("mounts"),
+            "debe indicar comprobar los mounts: {msg}"
+        );
+        assert!(
+            msg.contains("docker exec"),
+            "debe indicar la comprobación desde dentro: {msg}"
+        );
+        assert!(
+            msg.contains("/opt/stacks/matrix"),
+            "debe nombrar el path inexistente: {msg}"
+        );
+    }
+
+    #[test]
+    fn display_no_compose_file_should_list_four_names_without_mounts() {
+        let err = ComposeConfigsError::StackNotResolved {
+            project: PROJECT.to_string(),
+            tried: "/srv/proj: sin compose reconocible".to_string(),
+            cause: StackResolveCause::NoComposeFile,
+        };
+        let msg = err.to_string();
+        assert!(
+            msg.contains(&COMPOSE_FILE_NAMES.join(", ")),
+            "debe listar los cuatro nombres probados y en orden: {msg}"
+        );
+        let lower = msg.to_lowercase();
+        assert!(
+            !lower.contains("mount") && !lower.contains("montaje") && !lower.contains("montado"),
+            "NoComposeFile no debe hablar de montajes: {msg}"
+        );
+    }
+
+    #[test]
+    fn display_no_parent_should_name_cause_and_failing_entry() {
+        let err = ComposeConfigsError::StackNotResolved {
+            project: PROJECT.to_string(),
+            tried: "compose.yaml: sin directorio padre".to_string(),
+            cause: StackResolveCause::NoParent,
+        };
+        let msg = err.to_string();
+        assert!(msg.contains("directorio padre"), "{msg}");
+        assert!(msg.contains("compose.yaml"), "entrada que falló: {msg}");
+        assert!(msg.contains("config_files"), "label implicado: {msg}");
+    }
+
+    #[test]
+    fn summarize_should_report_five_of_five_unresolved() {
+        let labels: Vec<HashMap<String, String>> = (0..5)
+            .map(|i| missing_dir_labels(&format!("/opt/stacks/proj{i}"), &format!("proj{i}")))
+            .collect();
+        let summary = summarize_unresolved(&labels);
+        assert_eq!(summary.compose_containers, 5);
+        assert_eq!(summary.unresolved, 5);
+        assert_eq!(summary.sample_prefixes, vec!["/opt/stacks".to_string()]);
+    }
+
+    #[test]
+    fn summarize_should_count_one_of_three_when_two_resolve() {
+        let (_root_a, labels_a) = stack_fixture(&[("compose.yaml", "services: {}\n")]);
+        let (_root_b, labels_b) = stack_fixture(&[("compose.yaml", "services: {}\n")]);
+        let unresolved = missing_dir_labels("/opt/stacks/matrix", "matrix");
+        let summary = summarize_unresolved(&[labels_a, labels_b, unresolved]);
+        assert_eq!(summary.compose_containers, 3);
+        assert_eq!(summary.unresolved, 1);
+        assert_eq!(summary.sample_prefixes, vec!["/opt/stacks".to_string()]);
+    }
+
+    #[test]
+    fn summarize_should_ignore_containers_without_compose_labels() {
+        let summary = summarize_unresolved(&[HashMap::new(), HashMap::new()]);
+        assert_eq!(summary.compose_containers, 0);
+        assert_eq!(summary.unresolved, 0);
+        assert!(summary.sample_prefixes.is_empty());
+    }
+
+    #[test]
+    fn summarize_should_cap_distinct_prefixes_at_three() {
+        let labels: Vec<HashMap<String, String>> = (0..5)
+            .map(|i| missing_dir_labels(&format!("/srv/root{i}/proj"), &format!("proj{i}")))
+            .collect();
+        let summary = summarize_unresolved(&labels);
+        assert_eq!(summary.unresolved, 5);
+        assert_eq!(
+            summary.sample_prefixes.len(),
+            3,
+            "prefijos: {:?}",
+            summary.sample_prefixes
+        );
+        let unique: std::collections::HashSet<&String> = summary.sample_prefixes.iter().collect();
+        assert_eq!(
+            unique.len(),
+            3,
+            "prefijos distintos: {:?}",
+            summary.sample_prefixes
+        );
+    }
+
+    #[test]
+    fn startup_warn_should_be_single_with_count_prefixes_and_mount_mapping() {
+        let labels: Vec<HashMap<String, String>> = (0..5)
+            .map(|i| missing_dir_labels(&format!("/opt/stacks/proj{i}"), &format!("proj{i}")))
+            .collect();
+        let logged = capture_logs(tracing::Level::WARN, || {
+            warn_unresolved_stacks(&labels);
+        });
+        assert_eq!(
+            logged.lines().filter(|line| line.contains("WARN")).count(),
+            1,
+            "un único WARN: {logged}"
+        );
+        assert!(logged.contains("5/5 sin resolver"), "{logged}");
+        assert!(logged.contains("/opt/stacks"), "{logged}");
+        assert!(
+            logged.contains("/home/lorenzo/docker/dockge/stacks:/opt/stacks:ro"),
+            "debe incluir el remapeo de Dockge: {logged}"
+        );
+    }
+
+    #[test]
+    fn startup_warn_should_be_silent_when_all_resolve() {
+        let (_root, labels) = stack_fixture(&[("compose.yaml", "services: {}\n")]);
+        let logged = capture_logs(tracing::Level::WARN, || {
+            warn_unresolved_stacks(&[labels]);
+        });
+        assert!(!logged.contains("WARN"), "sin WARN: {logged}");
+    }
+
+    #[test]
+    fn startup_warn_should_be_silent_without_compose_containers() {
+        let logged = capture_logs(tracing::Level::WARN, || {
+            warn_unresolved_stacks(&[HashMap::new()]);
+        });
+        assert!(!logged.contains("WARN"), "sin WARN: {logged}");
     }
 }

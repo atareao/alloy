@@ -30,6 +30,7 @@ use crate::models::*;
 use crate::state::{
     http_client, AppState, JwtValidator, OidcMetadata, OidcStates, RolledBackGuard, TerminalFailed,
 };
+use crate::updates::compose_configs;
 use crate::updates::health_guard::restore_guards_from_history;
 use crate::workers::{cleanup_worker, state_worker, update_check_worker, CachedContainers};
 
@@ -259,6 +260,35 @@ async fn main() {
     } else {
         bollard::Docker::connect_with_local_defaults().expect("Failed Docker")
     };
+
+    // Diagnóstico de arranque (change compose-configs-diagnostic): un único
+    // WARN si hay contenedores compose en marcha cuyo compose no es
+    // localizable (label obsoleto o root de stacks sin montar). Es sólo
+    // diagnóstico: un fallo al listar no impide el arranque.
+    //
+    // El `list_containers` es one-shot (sólo al arrancar; no hay polling) y el
+    // `summarize_unresolved` posterior hace I/O síncrono de `stat` sobre unos
+    // pocos paths por contenedor: coste pequeño. Si la flota crece, moverlo a
+    // `tokio::task::spawn_blocking` para no bloquear el runtime.
+    let compose_labels: Vec<HashMap<String, String>> = match docker
+        .list_containers(Some(bollard::container::ListContainersOptions::<String> {
+            all: false,
+            ..Default::default()
+        }))
+        .await
+    {
+        Ok(list) => list
+            .into_iter()
+            .filter_map(|container| container.labels)
+            .collect(),
+        Err(e) => {
+            tracing::debug!(
+                "diagnóstico de compose omitido: no se pudieron listar contenedores: {e}"
+            );
+            Vec::new()
+        }
+    };
+    compose_configs::warn_unresolved_stacks(&compose_labels);
 
     // Broadcast channel for container state events
     let (tx, _) = broadcast::channel(128);

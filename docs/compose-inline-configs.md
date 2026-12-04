@@ -51,6 +51,8 @@ sustituye ese modelo:
   - `manifest_from_plan(plan)` / `parse_manifest(json)`
   - `interpolate(content, env)` (semántica de interpolación de compose)
   - `build_tar(files)` (tarball: dirs padre a 0755 + ficheros con `mode`/`uid`/`gid`)
+  - `summarize_unresolved(labels) -> UnresolvedSummary` /
+    `warn_unresolved_stacks(labels)` (diagnóstico de arranque, sin daemon)
 - `backend/src/updates/engine.rs` — trait `RecreateEngine` (fake-friendly):
   `upload_archive` y `download_from_container`; impl sobre `bollard::Docker`
   (archive API `GET`/`PUT /containers/{id}/archive`).
@@ -62,6 +64,8 @@ sustituye ese modelo:
   `run_start_guard` / `rollback_to_digest`.
 - `backend/src/db.rs` — tabla `compose_config_manifests(project PK, dir,
   targets_json, updated_at)` + helpers `get/upsert/delete_compose_manifest`.
+- `backend/src/main.rs` — WARN único de arranque con el resumen de stacks
+  compose no resolubles (`compose_configs::warn_unresolved_stacks`).
 - `backend/src/stacks.rs` — `update_stack_h` pasa el pool a `apply_with_guard`.
 - `backend/src/workers/scheduler.rs` — `update_check_worker` pasa el pool.
 - `backend/src/models.rs` — constantes `LABEL_COMPOSE_*`.
@@ -176,6 +180,44 @@ Si un contenedor sigue sin resolver, su label es realmente obsoleto (el path no
 existe ni en el host ni en el remapeo): redeploya ese stack para reescribir el
 label, o deja que use el manifest cacheado.
 
+## Diagnóstico
+
+Desde el change `compose-configs-diagnostic` (#232) el fallo de resolución
+expone su causa (`StackResolveCause`) y el arranque avisa **una sola vez** si
+hay stacks sin resolver.
+
+| Causa | Cuándo | Comprobación | Acción |
+|---|---|---|---|
+| `DirectoryMissing` | El directorio del label no existe **dentro del contenedor** de alloy | `docker inspect alloy --format '{{json .Mounts}}'` y `docker exec alloy test -e <path>` | Montar el root que falta (ver despliegue) o, si el path no existe ni en el host, redeployar el stack para reescribir el label |
+| `NoComposeFile` | El directorio existe pero no contiene `compose.yaml`, `compose.yml`, `docker-compose.yaml` ni `docker-compose.yml` | `docker exec alloy ls <dir>` | Revisar el label `config_files` o redeployar el stack |
+| `NoParent` | Una entrada de `...project.config_files` no es un path absoluto con directorio padre | `docker inspect <contenedor> --format '{{json .Config.Labels}}'` | Redeployar el stack (reescribe los labels) o sembrar el manifest cacheado |
+
+El `Display` de `StackNotResolved` incluye el path probado y la causa; sólo en
+`DirectoryMissing` presenta las **dos** causas posibles (label obsoleto **o**
+root no montado) y las comprobaciones de mounts, de modo que el redeploy deja
+de ser la única acción sugerida. `NoComposeFile` lista los cuatro nombres
+probados y no menciona montajes.
+
+**WARN de arranque:** alloy lista los contenedores en marcha, cuenta los que
+tienen labels de compose y cuántos resuelven, y emite un único
+`tracing::warn!` si alguno no resuelve:
+
+```text
+stacks compose sin resolver al arrancar: M/N sin resolver; prefijos de label no
+resueltos: <hasta 3>. Montajes esperados: cada root de stacks al mismo path que
+en el host y el remapeo de Dockge /home/lorenzo/docker/dockge/stacks:/opt/stacks:ro
+```
+
+No hay WARN si todos resuelven o si no hay contenedores de compose. Un fallo al
+listar contenedores se registra a `debug` y no impide el arranque.
+
+> [!NOTE]
+> El contador de `unresolved` incluye cualquier fallo de resolución, también
+> `MissingLabel`: un contenedor cuyo compose **sí** se localiza pero al que le
+> falta `com.docker.compose.project` cuenta como no resuelto porque la
+> recreación fallaría igual (no se puede cachear por proyecto). El WARN no
+> significa necesariamente «compose no encontrado».
+
 ## Decisiones
 
 1. **Resolución por labels, no por configuración:** los paths de los labels son
@@ -199,6 +241,11 @@ label, o deja que use el manifest cacheado.
 - Unitarios (`cargo test compose_configs`): resolvedor (sin labels, working_dir,
   padre de config_files, `compose.yml`, label obsoleto), plan desde cache,
   interpolación, merge multi-file, targets inválidos/duplicados.
+- Unitarios de diagnóstico (`cargo test compose_configs`): causa
+  `DirectoryMissing`/`NoComposeFile`/`NoParent`, texto del `Display` por causa,
+  `summarize_unresolved` (5/5, 1/3, 0/0, prefijos únicos ≤3) y el WARN de
+  arranque capturado con un subscriber de `tracing` (1 WARN con recuento y
+  mapeo de montaje; 0 WARN si todo resuelve o no hay compose).
 - Unitarios db (`cargo test compose_manifest`): upsert/get/delete y refresco.
 - Unitarios con fake engine (`cargo test materialize_should`): descarga gana con
   modo real (644 vs 0444), fallback a interpolación, refresco de cache, uso del
