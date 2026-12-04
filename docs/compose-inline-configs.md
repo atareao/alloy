@@ -19,10 +19,12 @@ inyección y disparó el incidente.
 
 El mecanismo de #222 asumía un **único** root `ALLOY_COMPOSE_STACKS_DIR` y
 `join(stacks_dir, project, rel(working_dir))`. En `co1` no se cumple: los stacks
-viven en varios roots (`/opt/stacks`, `/home/lorenzo/docker/dockge/stacks`,
-`/home/lorenzo/docker/webs`, `/home/lorenzo/docker/traefik`) y algunos labels
-están obsoletos (`continuwuation`/project `matrix` declara
-`/opt/stacks/matrix/compose.yaml`, que no existe). #229 sustituye ese modelo:
+no viven bajo un root común (`/home/lorenzo/docker/dockge/stacks`,
+`/home/lorenzo/docker/webs`, `/home/lorenzo/docker/traefik`) y, además, **Dockge
+escribe labels con su propio path interno** (`/opt/stacks/<project>`), porque
+lanza `docker compose` desde dentro de su contenedor, donde el host
+`/home/lorenzo/docker/dockge/stacks` está montado como `/opt/stacks`. #229
+sustituye ese modelo:
 
 1. **Resolución por labels de compose**, sin variables de entorno ni label
    propio: (1) `working_dir` si el directorio existe y contiene un compose
@@ -86,8 +88,11 @@ Flujo de `recreate_container` (único mecanismo de recreación: update hacia
 
 **Detección de stack:** `working_dir` (si el dir existe y contiene compose) y,
 en su defecto, el padre de la primera entrada de `config_files` (separadas por
-coma; `:` es legal en POSIX y no separa). Un label obsoleto se corrige
-redeployando el stack (reescribe los labels) o con el cache ya sembrado.
+coma; `:` es legal en POSIX y no separa). En `co1` los labels `/opt/stacks/*`
+**no** son obsoletos: son el path interno de Dockge y resuelven con el remapeo
+descrito en el despliegue. Un label realmente obsoleto (path inexistente incluso
+tras el remapeo) se corrige redeployando el stack (reescribe los labels) o con
+el cache ya sembrado.
 
 **Parseo y merge:** `serde_yaml`; sólo configs top-level con `content:` inline
 (`file:`/`external: true` se ignoran — limitación documentada). Precedencia de
@@ -122,21 +127,54 @@ despliegue).
 
 ## Cómo habilitar / desplegar (co1, repo infra)
 
-Montar los roots reales de stacks en alloy **read-only y al mismo path** que en
-el host, para que los paths de los labels sean válidos sin remapeo:
+Alloy resuelve el compose de cada stack leyendo los labels del contenedor. Los
+labels llevan **el path tal como lo vio quien creó el contenedor**:
+
+| Label | Valor típico en co1 | Fichero real en el host |
+|---|---|---|
+| `...project.working_dir` | `/opt/stacks/vector` | `/home/lorenzo/docker/dockge/stacks/vector` |
+| `...project.config_files` | `/opt/stacks/matrix/compose.yaml` | `/home/lorenzo/docker/dockge/stacks/matrix/compose.yaml` |
+| `...project.config_files` | `/home/lorenzo/docker/webs/martaprat.es/compose.yml` | idéntico |
+| `...project.config_files` | `/home/lorenzo/docker/traefik/compose.yaml` | idéntico |
+
+- Los stacks creados desde **Dockge** llevan `/opt/stacks/<project>`, que es el
+  path **dentro del contenedor de Dockge** (`./stacks:/opt/stacks`).
+- Los creados desde el **host** (`webs/*`, `traefik`, el propio `dockge`) llevan
+  paths de host reales.
+
+Por eso alloy necesita **dos** montajes read-only: los roots de host al mismo
+path, y el remapeo del root interno de Dockge:
 
 ```yaml
 volumes:
-  - /opt/stacks:/opt/stacks:ro
-  - /home/lorenzo/docker:/home/lorenzo/docker:ro
+  - /var/run/docker.sock:/var/run/docker.sock
+  - /home/lorenzo/docker:/home/lorenzo/docker:ro        # paths de host (webs, traefik, dockge/stacks)
+  - /home/lorenzo/docker/dockge/stacks:/opt/stacks:ro   # remapeo de los labels de Dockge
 ```
 
-Con eso, `ledld_mariadb`, `lc_mariadb`, `mp_mariadb` y `zennotes` se resuelven
-solos. **`matrix` (`continuwuation`) requiere un redeploy único** del stack para
-reescribir su label obsoleto (`/opt/stacks/matrix/compose.yaml` →
-`/home/lorenzo/docker/dockge/stacks/matrix/compose.yaml`); a partir de ahí el
-manifest cacheado cubre recreaciones futuras. Mientras no se redeploye, usa el
-cache si ya se sembró; si no, fail-closed (sin pérdida de config).
+> [!WARNING]
+> El `/opt/stacks` **del host** es un directorio legado (restos de `dendrite`,
+> `homepage`, `matrix`, `navidrome`, `nginx-ejemplo`) **sin ningún compose**.
+> Montar `/opt/stacks:/opt/stacks:ro` parece lo natural, pero deja a todos los
+> stacks de Dockge sin resolver: sus labels apuntan al `/opt/stacks` **interno**
+> de Dockge, no a ese.
+
+Con estos montajes **se resuelven todos** los stacks de co1, incluidos los que
+antes fallaban (`continuwuation`/`matrix`, `ledld_mariadb`, `lc_mariadb`,
+`mp_mariadb`, `zennotes`): `/opt/stacks/matrix/compose.yaml` se lee como
+`/home/lorenzo/docker/dockge/stacks/matrix/compose.yaml`. **No hace falta
+redeployar `matrix`** ni ningún otro stack.
+
+Verificación (dentro del contenedor `alloy`):
+
+```sh
+docker exec alloy test -f /opt/stacks/matrix/compose.yaml && echo OK-dockge-remap
+docker exec alloy test -f /home/lorenzo/docker/webs/martaprat.es/compose.yml && echo OK-host-path
+```
+
+Si un contenedor sigue sin resolver, su label es realmente obsoleto (el path no
+existe ni en el host ni en el remapeo): redeploya ese stack para reescribir el
+label, o deja que use el manifest cacheado.
 
 ## Decisiones
 
@@ -177,8 +215,9 @@ cache si ya se sembró; si no, fail-closed (sin pérdida de config).
   imágenes base, a tener en cuenta con permisos distintos.
 - **I/O síncrono** (`std::fs`) al leer compose/`.env` y construir el tarball
   dentro de contexto async: ficheros pequeños, tolerable.
-- **Redeploy manual de labels obsoletos**: no hay auto-reparación; el cache
-  cubre las recreaciones posteriores.
+- **Redeploy manual de labels realmente obsoletos** (path inexistente incluso
+  con el remapeo de Dockge): no hay auto-reparación; el cache cubre las
+  recreaciones posteriores.
 
 ## Follow-ups
 
