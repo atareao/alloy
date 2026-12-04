@@ -231,6 +231,14 @@ podman run -d \
   ghcr.io/atareao/alloy:latest
 ```
 
+> [!TIP]
+> **Compose inline `configs:`** — Compose injects `configs:` content into the container rootfs and does not expose it in the container spec, so Alloy preserves them by re-reading each stack's compose file. Container labels carry the path **as seen by whoever ran `docker compose`**, so mount the stack roots read-only at the same path on the host, plus the Dockge remap if your stacks are Dockge-managed (Dockge's labels point to its own internal `/opt/stacks`):
+> ```sh
+> -v /srv/docker:/srv/docker:ro \
+> -v /srv/docker/dockge/stacks:/opt/stacks:ro
+> ```
+> Details and the co1 example: [docs/compose-inline-configs.md](docs/compose-inline-configs.md).
+
 > [!IMPORTANT]
 > Alloy **requires OIDC** authentication. There is no simple JWT fallback. You must configure `OIDC_ISSUER_URL`, `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET`, and `OIDC_REDIRECT_URL`.
 
@@ -347,7 +355,7 @@ Alloy ships with a ready-to-use Quadlet file for running as a systemd user servi
 
 ```sh
 # 1. Copy the Quadlet
-cp alloy.container ~/.config/containers/systemd/
+cp alloy.container.example ~/.config/containers/systemd/alloy.container
 
 # 2. Create data directory for persistent state
 mkdir -p ~/.local/share/alloy/data
@@ -365,6 +373,7 @@ journalctl --user -u alloy -f
 
 The Quadlet automatically handles:
 - Docker socket mounting (switch to Podman socket by uncommenting `DOCKER_HOST`)
+- Stack roots mounted read-only at the same host path (plus the Dockge `/opt/stacks` remap) so Docker Compose inline `configs:` survive container recreation
 - Persistent SQLite storage (alerts, history, schedules, settings)
 - Optional custom config via `~/.config/alloy/config.yaml`
 - Restart on failure

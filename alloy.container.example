@@ -56,6 +56,18 @@ Volume=/run/user/1000/podman/podman.sock:/var/run/docker.sock:Z
 # La app guarda los JSON en el directorio data/ (relativo al WORKDIR /app)
 Volume=%h/.local/share/alloy/data:/app/data:Z
 
+# Directorios de stacks (read-only) — preservación de configs inline de compose
+# Alloy resuelve el compose de cada stack con los labels del contenedor
+# (com.docker.compose.project.{working_dir,config_files}), así que los roots
+# deben estar accesibles al MISMO path que en el host.
+# Ajusta las rutas a tu layout (aquí, bajo el home del usuario):
+Volume=%h/docker:%h/docker:ro
+# Si gestionas stacks con Dockge, añade TAMBIÉN el remapeo de su path interno:
+# Dockge lanza `docker compose` dentro de su contenedor (./stacks:/opt/stacks),
+# así que sus labels dicen /opt/stacks/<project>. NO montes el /opt/stacks del
+# host (suele ser un directorio legado sin compose): monta el directorio real.
+#Volume=%h/docker/dockge/stacks:/opt/stacks:ro
+
 # Puerto de la interfaz web
 PublishPort=3066:3066
 

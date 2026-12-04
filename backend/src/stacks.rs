@@ -14,7 +14,6 @@ use bollard::{
 };
 use futures::StreamExt;
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
@@ -169,7 +168,6 @@ async fn list_stacks_h(State(docker): State<Docker>) -> Json<Vec<StackInfo>> {
 
 async fn update_stack_h(
     State(docker): State<Docker>,
-    State(compose_stacks_dir): State<Option<PathBuf>>,
     State(settings): State<Arc<Mutex<Settings>>>,
     State(db_pool): State<DbPool>,
     State(update_history): State<Arc<Mutex<Vec<UpdateHistoryEntry>>>>,
@@ -257,7 +255,7 @@ async fn update_stack_h(
                     guard_interval,
                     guard_window,
                     rollback_on_failure,
-                    compose_stacks_dir.as_deref(),
+                    Some(&db_pool),
                 )
                 .await
             } else {

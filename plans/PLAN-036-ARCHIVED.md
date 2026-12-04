@@ -1,5 +1,7 @@
 # PLAN-036 — Implementation Plan
 
+> ⚠️ **Superado por #229 (2026-12-04).** `ALLOY_COMPOSE_STACKS_DIR` ya no existe y el mount `/stacks:ro` es incorrecto: los labels de Dockge apuntan a `/opt/stacks/<project>` (path interno de Dockge). Mapeo vigente en `docs/compose-inline-configs.md` (sección despliegue): `/home/lorenzo/docker:/home/lorenzo/docker:ro` + `/home/lorenzo/docker/dockge/stacks:/opt/stacks:ro`. No requiere redeploy de `matrix`.
+
 ## Goals
 - Deploy the alloy stack on co1 repository infrastructure with a read-only mount at `/home/lorenzo/docker/dockge/stacks:/stacks:ro` and environment variable `ALLOY_COMPOSE_STACKS_DIR=/stacks` so that vector/quantum/matrix/hookbridge updates succeed.
 - Ensure the deployment does not break existing functionality and that the stack can be installed via `qctl install --stacks-root ~/.config/containers/available`.
@@ -25,9 +27,7 @@
 
 ### Deployment
 1. Ensure `/home/lorenzo/docker/dockge/stacks` directory exists and is owned by the runner user.
-2. Create/modify `alloy.yml` in that directory with:
-   - A read‑only volume mount `source: /home/lorenzo/docker/dockge/stacks` `target: /stacks` `readonly: true`.
-   - An environment variable `ALLOY_COMPOSE_STACKS_DIR=/stacks`.
+2. Create/modify `alloy.yml` in that directory with the current layout (superseded #229): a read-only mount `/home/lorenzo/docker:/home/lorenzo/docker:ro` plus the Dockge remap `/home/lorenzo/docker/dockge/stacks:/opt/stacks:ro`. **No** environment variable (removed).
 3. Run `qctl install --stacks-root ~/.config/containers/available` to make the stack available.
 4. Verify installation with `qctl status --stacks ~/.config/containers/available/alloy`.
 

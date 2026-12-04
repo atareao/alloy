@@ -19,11 +19,23 @@ services:
       FQDN: ${FQDN}
       PORT: "3066"
       DEFAULT_ROLLBACK_ON_FAILURE: "true"
-      ALLOY_COMPOSE_STACKS_DIR: "/stacks"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - alloy-data:/app/data
-      - /home/lorenzo/docker/dockge/stacks:/stacks:ro
+      # ── Directorios de stacks: read-only y al MISMO path que los labels ──
+      # Alloy resuelve el compose de cada stack con los labels
+      # com.docker.compose.project.{working_dir,config_files} del contenedor.
+      # Esos labels llevan el path tal como lo vio quien creó el contenedor:
+      #  · Dockge crea los stacks DESDE SU CONTENEDOR, donde el host
+      #    /home/lorenzo/docker/dockge/stacks está montado como /opt/stacks,
+      #    así que sus labels dicen /opt/stacks/<project> (path interno de Dockge).
+      #  · Los stacks creados desde el host (webs, traefik, dockge) llevan paths
+      #    de host reales.
+      # Por eso se montan las dos cosas: los roots de host y el remapeo de Dockge.
+      # OJO: el /opt/stacks DEL HOST es un directorio legado SIN compose; montarlo
+      # dejaría a todos los stacks de Dockge sin resolver.
+      - /home/lorenzo/docker:/home/lorenzo/docker:ro
+      - /home/lorenzo/docker/dockge/stacks:/opt/stacks:ro
     # GID del socket de Docker en el host (999 en co1) para el usuario no privilegiado `app`.
     group_add:
       - "999"

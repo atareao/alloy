@@ -11,7 +11,6 @@ use bollard::{
     Docker,
 };
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::{broadcast, Mutex, Notify};
@@ -208,7 +207,7 @@ pub(crate) async fn recreate_container<E: RecreateEngine>(
     cid: &str,
     image_full: &str,
     _digest: Option<&str>,
-    stacks_dir: Option<&std::path::Path>,
+    db_pool: Option<&DbPool>,
 ) -> Result<(), String> {
     // 1. Stop the old container
     engine
@@ -219,7 +218,7 @@ pub(crate) async fn recreate_container<E: RecreateEngine>(
     // 2. Rename old container as backup
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
+        .unwrap_or_default()
         .as_secs();
     let backup_name = format!("{}-old-{}", name, ts);
     engine
@@ -271,7 +270,7 @@ pub(crate) async fn recreate_container<E: RecreateEngine>(
     // el engine no los expone en el spec del contenedor, así que hay que
     // inyectarlos en el rootfs del contenedor nuevo ANTES de arrancarlo.
     // Fail-closed: cualquier error aborta la recreación restaurando el backup.
-    if let Err(e) = materialize_inline_configs(engine, name, &labels, stacks_dir).await {
+    if let Err(e) = materialize_inline_configs(engine, name, &backup_name, &labels, db_pool).await {
         tracing::warn!(
             "recreate_container: materialización de configs inline falló para '{}': {e} — rollback al backup",
             name
@@ -308,33 +307,195 @@ pub(crate) async fn recreate_container<E: RecreateEngine>(
 /// Detecta y materializa los `configs:` inline de Docker Compose en el rootfs
 /// del contenedor recién creado (antes del `start`).
 ///
+/// El stack se resuelve por los labels de compose; si no es localizable se usa
+/// el manifest cacheado por `project`. Para cada target el contenido se
+/// descarga del contenedor **antiguo** (renombrado a backup), preservando el
+/// `mode`/`uid`/`gid` reales; si la descarga falla se interpola el `content:`
+/// del compose. Sin ninguna de las dos fuentes ⇒ fail-closed.
+///
 /// No-op si el contenedor no es de compose o su servicio no usa configs
-/// inline. Un solo tarball (dirs padre a 0755 + ficheros con su
-/// `mode`/`uid`/`gid`) extraído en `/`. Cualquier error de plan/subida se
-/// propaga para activar el fail-closed de [`recreate_container`].
+/// inline. Un solo tarball (dirs padre a 0755 + ficheros con sus metadatos)
+/// extraído en `/`.
 async fn materialize_inline_configs<E: RecreateEngine>(
     engine: &E,
-    name: &str,
+    new_name: &str,
+    old_name: &str,
     labels: &HashMap<String, String>,
-    stacks_dir: Option<&std::path::Path>,
+    db_pool: Option<&DbPool>,
 ) -> Result<(), String> {
     let service = labels
         .get(LABEL_COMPOSE_SERVICE)
         .map(String::as_str)
         .unwrap_or("");
-    let plan = compose_configs::plan_inline_configs(labels, service, stacks_dir)
-        .map_err(|e| e.to_string())?;
+
+    let project = labels
+        .get(LABEL_COMPOSE_PROJECT)
+        .cloned()
+        .unwrap_or_default();
+    let cached = load_cached_targets(db_pool, &project).await;
+
+    let (plan, resolved) = match compose_configs::resolve_stack_compose(labels) {
+        Ok(Some(resolved)) => {
+            // Se pasa el cache también aquí: si el servicio del label no existe
+            // en el compose, se cae al manifest en vez de vaciarlo.
+            let plan = compose_configs::plan_inline_configs(
+                labels,
+                service,
+                Some(&resolved),
+                cached.as_deref(),
+            )
+            .map_err(|e| e.to_string())?;
+            (plan, Some(resolved))
+        }
+        Ok(None) => (Vec::new(), None),
+        Err(resolve_err) => {
+            // Compose no localizable (label obsoleto/fichero movido): usar el
+            // manifest cacheado si existe; si no, fail-closed con diagnóstico.
+            match cached {
+                Some(targets) => {
+                    let plan =
+                        compose_configs::plan_inline_configs(labels, service, None, Some(&targets))
+                            .map_err(|e| e.to_string())?;
+                    (plan, None)
+                }
+                None => return Err(resolve_err.to_string()),
+            }
+        }
+    };
+
     if plan.is_empty() {
+        // Compose localizable sin configs inline ⇒ refrescar el cache para no
+        // conservar targets obsoletos.
+        if let Some(resolved) = &resolved {
+            persist_manifest(db_pool, resolved, &plan).await;
+        }
         return Ok(());
     }
+
+    if let Some(resolved) = &resolved {
+        persist_manifest(db_pool, resolved, &plan).await;
+    }
+
+    let mut files = Vec::with_capacity(plan.len());
+    for planned in plan {
+        let target = planned.target.display().to_string();
+        match engine.download_from_container(old_name, &target).await {
+            Ok(downloaded) => files.push(compose_configs::MaterializedFile {
+                target: planned.target,
+                content: downloaded.content,
+                mode: downloaded.mode,
+                uid: downloaded.uid,
+                gid: downloaded.gid,
+            }),
+            Err(download_err) => match planned.content {
+                Some(content) => {
+                    tracing::debug!(
+                        "recreate_container: descarga de '{target}' falló ({download_err}); \
+                         fallback a interpolación del compose"
+                    );
+                    files.push(compose_configs::MaterializedFile {
+                        target: planned.target,
+                        content,
+                        mode: planned.mode,
+                        uid: planned.uid,
+                        gid: planned.gid,
+                    });
+                }
+                None => {
+                    return Err(format!(
+                        "no se pudo obtener el contenido de '{target}': descarga del \
+                         contenedor falló ({download_err}) y no hay content: interpolable"
+                    ));
+                }
+            },
+        }
+    }
+
     tracing::debug!(
-        "recreate_container: materializando {} config(s) inline en '{name}'",
-        plan.len()
+        "recreate_container: materializando {} config(s) inline en '{new_name}'",
+        files.len()
     );
-    let tarball = compose_configs::build_tar(&plan).map_err(|e| e.to_string())?;
+    let tarball = compose_configs::build_tar(&files).map_err(|e| e.to_string())?;
     engine
-        .upload_archive(name, "/", bytes::Bytes::from(tarball))
+        .upload_archive(new_name, "/", bytes::Bytes::from(tarball))
         .await
+}
+
+/// Carga los targets cacheados de un `project` (best-effort: sin DB o sin fila
+/// ⇒ `None`).
+async fn load_cached_targets(
+    db_pool: Option<&DbPool>,
+    project: &str,
+) -> Option<Vec<compose_configs::ConfigTarget>> {
+    let pool = db_pool?;
+    if project.is_empty() {
+        return None;
+    }
+    let conn = match pool.get().await {
+        Ok(conn) => conn,
+        Err(e) => {
+            tracing::warn!("compose manifest: pool de DB no disponible: {e}");
+            return None;
+        }
+    };
+    let guard = match conn.lock() {
+        Ok(guard) => guard,
+        Err(e) => {
+            tracing::warn!("compose manifest: mutex de DB envenenado: {e}");
+            return None;
+        }
+    };
+    let row = db::get_compose_manifest(&guard, project)?;
+    match compose_configs::parse_manifest(&row.targets_json) {
+        Ok(targets) => Some(targets),
+        Err(e) => {
+            tracing::warn!(
+                "compose manifest: targets cacheados inválidos para '{}': {e}",
+                project
+            );
+            None
+        }
+    }
+}
+
+/// Refresca el manifest cacheado del proyecto (best-effort: un fallo de BD no
+/// aborta la recreación, que ya tiene todo lo necesario para materializar).
+async fn persist_manifest(
+    db_pool: Option<&DbPool>,
+    resolved: &compose_configs::ResolvedCompose,
+    plan: &[compose_configs::InlineConfigFile],
+) {
+    let Some(pool) = db_pool else {
+        return;
+    };
+    let targets = compose_configs::manifest_from_plan(plan);
+    let targets_json = match serde_json::to_string(&targets) {
+        Ok(json) => json,
+        Err(e) => {
+            tracing::warn!(
+                "compose manifest: no se pudo serializar el manifest de '{}': {e}",
+                resolved.project
+            );
+            return;
+        }
+    };
+    let dir = resolved.dir.display().to_string();
+    match pool.get().await {
+        Ok(conn) => match conn.lock() {
+            Ok(guard) => {
+                if let Err(e) =
+                    db::upsert_compose_manifest(&guard, &resolved.project, &dir, &targets_json)
+                {
+                    tracing::warn!(
+                        "compose manifest: no se pudo cachear '{}': {e}",
+                        resolved.project
+                    );
+                }
+            }
+            Err(e) => tracing::warn!("compose manifest: mutex de DB envenenado: {e}"),
+        },
+        Err(e) => tracing::warn!("compose manifest: pool de DB no disponible: {e}"),
+    }
 }
 
 /// Resultado de la guarda de arranque aplicada a una política.
@@ -373,7 +534,7 @@ pub(crate) async fn rollback_to_digest<E: RecreateEngine>(
     engine: &E,
     name: &str,
     old_digest: &str,
-    stacks_dir: Option<&std::path::Path>,
+    db_pool: Option<&DbPool>,
 ) -> Result<(), String> {
     let reference = rollback_reference(old_digest);
     if reference.is_empty() {
@@ -388,7 +549,7 @@ pub(crate) async fn rollback_to_digest<E: RecreateEngine>(
         .ok_or_else(|| format!("no se pudo inspeccionar '{}' para el rollback", name))?;
     // El mecanismo único de recreación materializa también los configs inline
     // de compose (issue #222): el rollback hereda el fix.
-    recreate_container(engine, name, &cid, &reference, Some(&reference), stacks_dir).await
+    recreate_container(engine, name, &cid, &reference, Some(&reference), db_pool).await
 }
 
 /// Ejecuta la guarda de arranque sano sobre un contenedor ya recreado con la
@@ -416,7 +577,7 @@ pub(crate) async fn run_start_guard(
     max_attempts: u32,
     interval_secs: u64,
     window_secs: u64,
-    stacks_dir: Option<&std::path::Path>,
+    db_pool: Option<&DbPool>,
 ) -> Result<GuardRun, AppError> {
     let max_attempts = max_attempts.max(1);
     let mut attempts = 0u32;
@@ -479,7 +640,7 @@ pub(crate) async fn run_start_guard(
         crate::updates::digest::short_digest(old_digest)
     );
 
-    let rolled_back = rollback_to_digest(docker, name, old_digest, stacks_dir).await;
+    let rolled_back = rollback_to_digest(docker, name, old_digest, db_pool).await;
     if let Err(e) = &rolled_back {
         tracing::error!("update-guard [{}]: rollback falló: {}", name, e);
     }
@@ -554,9 +715,9 @@ pub(crate) async fn apply_with_guard(
     interval_secs: u64,
     window_secs: u64,
     rollback_on_failure: bool,
-    stacks_dir: Option<&std::path::Path>,
+    db_pool: Option<&DbPool>,
 ) -> Result<GuardRun, AppError> {
-    recreate_container(docker, name, cid, image_full, manifest_digest, stacks_dir)
+    recreate_container(docker, name, cid, image_full, manifest_digest, db_pool)
         .await
         .map_err(AppError::Docker)?;
 
@@ -574,7 +735,7 @@ pub(crate) async fn apply_with_guard(
         max_attempts,
         interval_secs,
         window_secs,
-        stacks_dir,
+        db_pool,
     )
     .await
 }
@@ -721,7 +882,6 @@ struct PendingUpdate {
 #[allow(clippy::too_many_arguments)]
 pub async fn update_container_h(
     State(docker): State<Docker>,
-    State(compose_stacks_dir): State<Option<PathBuf>>,
     State(settings): State<Arc<Mutex<Settings>>>,
     State(update_history): State<Arc<Mutex<Vec<UpdateHistoryEntry>>>>,
     State(db_pool): State<DbPool>,
@@ -838,7 +998,7 @@ pub async fn update_container_h(
         guard_interval,
         guard_window,
         rollback_on_failure,
-        compose_stacks_dir.as_deref(),
+        Some(&db_pool),
     )
     .await
     {
@@ -957,7 +1117,6 @@ pub(crate) fn guard_outcome_message(outcome: GuardOutcome) -> &'static str {
 
 pub async fn update_all_h(
     State(docker): State<Docker>,
-    State(compose_stacks_dir): State<Option<PathBuf>>,
     State(settings): State<Arc<Mutex<Settings>>>,
     State(update_history): State<Arc<Mutex<Vec<UpdateHistoryEntry>>>>,
     State(db_pool): State<DbPool>,
@@ -1082,7 +1241,7 @@ pub async fn update_all_h(
             guard_interval,
             guard_window,
             rollback_on_failure,
-            compose_stacks_dir.as_deref(),
+            Some(&db_pool),
         )
         .await
         {
@@ -1313,7 +1472,6 @@ async fn check_and_apply_all(
     update_policies: &Arc<Mutex<Vec<UpdatePolicy>>>,
     terminal_failed: &TerminalFailed,
     rolled_back: &RolledBackGuard,
-    compose_stacks_dir: Option<&std::path::Path>,
 ) -> Vec<ContainerInfo> {
     // Best-effort: si la BD no está disponible se registra y el batch arranca
     // con lista vacía (no hay respuesta HTTP que degradar aquí).
@@ -1595,7 +1753,6 @@ async fn check_and_apply_all(
                             rolled_back,
                             &pending,
                             &policy,
-                            compose_stacks_dir,
                             &mut this_ok,
                             total,
                             checked,
@@ -1814,7 +1971,6 @@ pub async fn check_all_h(
     State(state_notify): State<Arc<Notify>>,
     State(terminal_failed): State<TerminalFailed>,
     State(rolled_back): State<RolledBackGuard>,
-    State(compose_stacks_dir): State<Option<PathBuf>>,
 ) -> Json<Vec<ContainerInfo>> {
     // Reset cancel flag at start
     cancel_check.store(false, Ordering::SeqCst);
@@ -1831,7 +1987,6 @@ pub async fn check_all_h(
         &update_policies,
         &terminal_failed,
         &rolled_back,
-        compose_stacks_dir.as_deref(),
     )
     .await;
     Json(containers)
@@ -1876,7 +2031,6 @@ async fn apply_single_policy(
     rolled_back: &RolledBackGuard,
     p: &PendingUpdate,
     policy: &UpdatePolicy,
-    compose_stacks_dir: Option<&std::path::Path>,
     any_success: &mut bool,
     total: u32,
     checked: u32,
@@ -2045,7 +2199,7 @@ async fn apply_single_policy(
                     guard_interval,
                     guard_window,
                     policy.rollback_on_failure,
-                    compose_stacks_dir,
+                    Some(db_pool),
                 )
                 .await
                 {
@@ -2159,7 +2313,7 @@ async fn apply_single_policy(
                     guard_interval,
                     guard_window,
                     policy.rollback_on_failure,
-                    compose_stacks_dir,
+                    Some(db_pool),
                 )
                 .await
             } else {
@@ -2375,7 +2529,6 @@ async fn apply_policies_background(
     pending: &[PendingUpdate],
     terminal_failed: &TerminalFailed,
     rolled_back: &RolledBackGuard,
-    compose_stacks_dir: Option<&std::path::Path>,
 ) {
     tracing::info!(
         "apply_policies_background: iniciando con {} pendientes: {:?}",
@@ -2409,7 +2562,6 @@ async fn apply_policies_background(
             rolled_back,
             p,
             &policy,
-            compose_stacks_dir,
             &mut any_success,
             0, // total
             0, // checked
@@ -2792,7 +2944,6 @@ mod tests {
             &rolled_back,
             &p,
             &policy,
-            None,
             &mut any_success,
             1,
             1,
@@ -3219,6 +3370,10 @@ mod tests {
         inspect: bollard::models::ContainerInspectResponse,
         /// Operación que debe fallar (p. ej. `Some("upload")`); `None` = todo OK.
         fail_on: Option<&'static str>,
+        /// Ficheros "presentes" en el contenedor antiguo, por path absoluto.
+        downloads: StdMutex<HashMap<String, crate::updates::engine::ContainerFile>>,
+        /// Tarballs subidos `(container, path, bytes)`.
+        uploads: StdMutex<Vec<(String, String, bytes::Bytes)>>,
     }
 
     impl FakeEngine {
@@ -3227,17 +3382,51 @@ mod tests {
                 calls: StdMutex::new(Vec::new()),
                 inspect,
                 fail_on: None,
+                downloads: StdMutex::new(HashMap::new()),
+                uploads: StdMutex::new(Vec::new()),
             }
         }
 
-        /// Fake que falla la operación dada (`"upload"`, …).
+        /// Fake que falla la operación dada (`"upload"`, `"download"`, …).
         fn failing_on(mut self, op: &'static str) -> Self {
             self.fail_on = Some(op);
             self
         }
 
+        /// El contenedor antiguo tiene `path` con el contenido/metadatos dados.
+        fn with_download(self, path: &str, content: &[u8], mode: u32, uid: u32, gid: u32) -> Self {
+            self.downloads.lock().expect("mutex").insert(
+                path.to_string(),
+                crate::updates::engine::ContainerFile {
+                    content: content.to_vec(),
+                    mode,
+                    uid,
+                    gid,
+                },
+            );
+            self
+        }
+
         fn record(&self, call: String) {
             self.calls.lock().expect("mutex").push(call);
+        }
+
+        /// `(mode, content)` del último fichero subido cuyo path termina en `suffix`.
+        fn uploaded_file(&self, suffix: &str) -> (u32, Vec<u8>) {
+            let uploads = self.uploads.lock().expect("mutex");
+            let (_, _, tar) = uploads.last().expect("debe haber un upload");
+            let mut archive = tar::Archive::new(&tar[..]);
+            for entry in archive.entries().expect("entries") {
+                let mut entry = entry.expect("entry");
+                let path = entry.path().expect("path").display().to_string();
+                if path.trim_start_matches("./").ends_with(suffix) {
+                    let mode = entry.header().mode().expect("mode");
+                    let mut content = Vec::new();
+                    std::io::Read::read_to_end(&mut entry, &mut content).expect("leer");
+                    return (mode, content);
+                }
+            }
+            panic!("no se subió ningún fichero con sufijo '{suffix}': {uploads:?}");
         }
     }
 
@@ -3285,9 +3474,14 @@ mod tests {
             &self,
             name: &str,
             path: &str,
-            _tar: bytes::Bytes,
+            tar: bytes::Bytes,
         ) -> impl Future<Output = Result<(), String>> + Send {
             self.record(format!("upload {name} {path}"));
+            self.uploads.lock().expect("mutex").push((
+                name.to_string(),
+                path.to_string(),
+                tar.clone(),
+            ));
             let failing = self.fail_on == Some("upload");
             async move {
                 if failing {
@@ -3295,6 +3489,23 @@ mod tests {
                 } else {
                     Ok(())
                 }
+            }
+        }
+
+        fn download_from_container(
+            &self,
+            name: &str,
+            path: &str,
+        ) -> impl Future<Output = Result<crate::updates::engine::ContainerFile, String>> + Send
+        {
+            self.record(format!("download {name} {path}"));
+            let failing = self.fail_on == Some("download");
+            let file = self.downloads.lock().expect("mutex").get(path).cloned();
+            async move {
+                if failing {
+                    return Err("download no disponible (fake)".to_string());
+                }
+                file.ok_or_else(|| format!("no such file '{path}'"))
             }
         }
     }
@@ -3334,7 +3545,7 @@ mod tests {
 
         assert!(
             result.is_err(),
-            "sin stacks_dir el plan falla ⇒ recreate_container debe devolver Err: {result:?}"
+            "sin compose localizable ni cache el plan falla ⇒ recreate_container debe devolver Err: {result:?}"
         );
         let calls = engine.calls.lock().expect("mutex").clone();
         assert_eq!(calls[0], "stop cid-old");
@@ -3383,18 +3594,11 @@ mod tests {
     /// start del contenedor nuevo.
     #[tokio::test]
     async fn recreate_container_fail_closed_should_restore_backup_on_upload_error() {
-        let (root, labels, _target) = compose_stack_fixture();
+        let (_root, labels, _target) = compose_stack_fixture();
         let engine = FakeEngine::new(fake_inspect(labels)).failing_on("upload");
 
-        let result = recreate_container(
-            &engine,
-            "vector",
-            "cid-old",
-            "alpine:3.23",
-            None,
-            Some(root.path()),
-        )
-        .await;
+        let result =
+            recreate_container(&engine, "vector", "cid-old", "alpine:3.23", None, None).await;
 
         assert!(result.is_err(), "upload fallido ⇒ Err: {result:?}");
         let calls = engine.calls.lock().expect("mutex").clone();
@@ -3405,15 +3609,20 @@ mod tests {
         assert_eq!(calls[0], "stop cid-old");
         assert_eq!(calls[2], format!("inspect {backup}"));
         assert_eq!(calls[3], "create vector");
-        // El plan es válido (stacks_dir configurado): el fallo es el upload.
-        assert_eq!(calls[4], "upload vector /");
-        // Fail-closed: remove del nuevo, restore del nombre y start del original.
-        assert_eq!(calls[5], "remove vector");
-        assert_eq!(calls[6], format!("rename {backup} -> vector"));
-        assert_eq!(calls[7], "start vector");
-        assert_eq!(calls.len(), 8, "{calls:?}");
+        // El plan es válido: se descarga del contenedor antiguo (sin fichero ⇒
+        // fallback a interpolación) y el fallo ocurre en el upload.
         assert!(
-            !calls[..5].iter().any(|c| c.starts_with("start ")),
+            calls[4].starts_with("download "),
+            "primero se intenta descargar del contenedor antiguo: {calls:?}"
+        );
+        assert_eq!(calls[5], "upload vector /");
+        // Fail-closed: remove del nuevo, restore del nombre y start del original.
+        assert_eq!(calls[6], "remove vector");
+        assert_eq!(calls[7], format!("rename {backup} -> vector"));
+        assert_eq!(calls[8], "start vector");
+        assert_eq!(calls.len(), 9, "{calls:?}");
+        assert!(
+            !calls[..6].iter().any(|c| c.starts_with("start ")),
             "el contenedor nuevo NUNCA debe arrancarse: {calls:?}"
         );
     }
@@ -3423,11 +3632,10 @@ mod tests {
     /// ocurre ANTES del start del contenedor de rollback.
     #[tokio::test]
     async fn rollback_to_digest_should_upload_configs_before_start() {
-        let (root, labels, _target) = compose_stack_fixture();
+        let (_root, labels, _target) = compose_stack_fixture();
         let engine = FakeEngine::new(fake_inspect(labels));
 
-        let result =
-            rollback_to_digest(&engine, "vector", "sha256:abc123", Some(root.path())).await;
+        let result = rollback_to_digest(&engine, "vector", "sha256:abc123", None).await;
 
         assert!(result.is_ok(), "{result:?}");
         let calls = engine.calls.lock().expect("mutex").clone();
@@ -3456,6 +3664,228 @@ mod tests {
             calls.last().map(String::as_str),
             Some(format!("remove {backup}").as_str()),
             "{calls:?}"
+        );
+    }
+
+    // ── materialize_inline_configs: origen de contenido (issue #229) ──
+
+    /// La descarga del contenedor antiguo gana y aporta los metadatos reales
+    /// (644), no el `mode` del compose (0400 por defecto).
+    #[tokio::test]
+    async fn materialize_should_prefer_downloaded_content_and_real_mode() {
+        let (_root, labels, target) = compose_stack_fixture();
+        let engine = FakeEngine::new(fake_inspect(labels.clone())).with_download(
+            target.to_str().expect("target"),
+            b"from-container\n",
+            0o644,
+            1000,
+            1000,
+        );
+
+        materialize_inline_configs(&engine, "vector", "vector-old-1", &labels, None)
+            .await
+            .expect("materialización con descarga");
+
+        let (mode, content) = engine.uploaded_file("vector.yaml");
+        assert_eq!(
+            mode & 0o7777,
+            0o644,
+            "debe usarse el modo real del contenedor, no el 0400 del compose"
+        );
+        assert_eq!(content, b"from-container\n", "contenido del contenedor");
+        assert!(
+            engine
+                .calls
+                .lock()
+                .expect("mutex")
+                .iter()
+                .any(|c| c.starts_with("download vector-old-1 /etc/vector/vector.yaml")),
+            "debe descargarse del contenedor antiguo"
+        );
+    }
+
+    /// Si la descarga falla, se interpola el `content:` del compose con el
+    /// `.env` del stack y se usa el `mode` del compose.
+    #[tokio::test]
+    async fn materialize_should_fallback_to_compose_interpolation_when_download_fails() {
+        let (_root, labels, _target) = compose_stack_fixture();
+        // Sin entradas en `downloads` ⇒ la descarga devuelve Err.
+        let engine = FakeEngine::new(fake_inspect(labels.clone()));
+
+        materialize_inline_configs(&engine, "vector", "vector-old-1", &labels, None)
+            .await
+            .expect("fallback a interpolación");
+
+        let (mode, content) = engine.uploaded_file("vector.yaml");
+        assert_eq!(mode & 0o7777, 0o400, "modo del compose al interpolar");
+        assert_eq!(
+            content, b"hello world\n",
+            "contenido interpolado del compose"
+        );
+    }
+
+    /// Compose localizable ⇒ se refresca el manifest cacheado por proyecto.
+    #[tokio::test]
+    async fn materialize_should_refresh_manifest_when_compose_is_resolvable() {
+        let pool = crate::db::test_pool();
+        let (_root, labels, target) = compose_stack_fixture();
+        let engine = FakeEngine::new(fake_inspect(labels.clone())).with_download(
+            target.to_str().expect("target"),
+            b"kept\n",
+            0o644,
+            0,
+            0,
+        );
+
+        materialize_inline_configs(&engine, "vector", "old", &labels, Some(&pool))
+            .await
+            .expect("materialización");
+
+        let row = {
+            let obj = pool.get().await.expect("conexión de test");
+            let conn = obj.lock().expect("lock");
+            crate::db::get_compose_manifest(&conn, "vector").expect("manifest cacheado")
+        };
+        assert!(
+            row.targets_json.contains("/etc/vector/vector.yaml"),
+            "el manifest debe reflejar los targets resueltos: {}",
+            row.targets_json
+        );
+    }
+
+    /// Compose perdido pero manifest cacheado ⇒ se preservan los targets con
+    /// contenido del contenedor.
+    #[tokio::test]
+    async fn materialize_should_use_cached_manifest_when_compose_is_gone() {
+        let pool = crate::db::test_pool();
+        let (_root, labels, target) = compose_stack_fixture();
+        let engine = FakeEngine::new(fake_inspect(labels.clone())).with_download(
+            target.to_str().expect("target"),
+            b"kept\n",
+            0o644,
+            0,
+            0,
+        );
+        materialize_inline_configs(&engine, "vector", "old", &labels, Some(&pool))
+            .await
+            .expect("primera materialización (compose localizable)");
+
+        let gone = HashMap::from([
+            (
+                LABEL_COMPOSE_CONFIG_FILES.to_string(),
+                "/opt/stacks/gone/compose.yaml".to_string(),
+            ),
+            (
+                LABEL_COMPOSE_WORKING_DIR.to_string(),
+                "/opt/stacks/gone".to_string(),
+            ),
+            (LABEL_COMPOSE_PROJECT.to_string(), "vector".to_string()),
+            (LABEL_COMPOSE_SERVICE.to_string(), "vector".to_string()),
+        ]);
+        let engine2 = FakeEngine::new(fake_inspect(gone.clone())).with_download(
+            target.to_str().expect("target"),
+            b"kept\n",
+            0o644,
+            0,
+            0,
+        );
+        materialize_inline_configs(&engine2, "vector", "old", &gone, Some(&pool))
+            .await
+            .expect("segunda materialización (cache)");
+
+        let (mode, content) = engine2.uploaded_file("vector.yaml");
+        assert_eq!(mode & 0o7777, 0o644);
+        assert_eq!(content, b"kept\n");
+    }
+
+    /// Compose localizable pero SIN el servicio del label ⇒ se usa el manifest
+    /// cacheado y NO se vacía el cache (issue del reviewer).
+    #[tokio::test]
+    async fn materialize_should_keep_cache_when_service_is_missing_from_compose() {
+        let pool = crate::db::test_pool();
+        let (_root, labels, target) = compose_stack_fixture();
+        // El compose del fixture solo declara el servicio `vector`; pedimos uno
+        // inexistente para simular un label de servicio desincronizado.
+        let mut ghost = labels.clone();
+        ghost.insert(LABEL_COMPOSE_SERVICE.to_string(), "ghost".to_string());
+        {
+            let obj = pool.get().await.expect("conexión de test");
+            let conn = obj.lock().expect("lock");
+            crate::db::upsert_compose_manifest(
+                &conn,
+                "vector",
+                "/opt/stacks/gone",
+                r#"[{"target":"/etc/vector/vector.yaml","mode":420,"uid":0,"gid":0}]"#,
+            )
+            .expect("sembrar manifest");
+        }
+        let engine = FakeEngine::new(fake_inspect(ghost.clone())).with_download(
+            target.to_str().expect("target"),
+            b"kept\n",
+            0o644,
+            0,
+            0,
+        );
+
+        materialize_inline_configs(&engine, "vector", "old", &ghost, Some(&pool))
+            .await
+            .expect("servicio ausente ⇒ cache");
+
+        let (mode, content) = engine.uploaded_file("vector.yaml");
+        assert_eq!(mode & 0o7777, 0o644);
+        assert_eq!(content, b"kept\n");
+        let row = {
+            let obj = pool.get().await.expect("conexión de test");
+            let conn = obj.lock().expect("lock");
+            crate::db::get_compose_manifest(&conn, "vector").expect("manifest")
+        };
+        assert!(
+            row.targets_json.contains("/etc/vector/vector.yaml"),
+            "no debe vaciarse el cache: {}",
+            row.targets_json
+        );
+    }
+
+    /// Ni descarga ni `content:` interpolable ⇒ fail-closed sin subir nada.
+    #[tokio::test]
+    async fn materialize_should_fail_closed_when_no_download_and_no_compose_content() {
+        let pool = crate::db::test_pool();
+        {
+            let obj = pool.get().await.expect("conexión de test");
+            let conn = obj.lock().expect("lock");
+            crate::db::upsert_compose_manifest(
+                &conn,
+                "vector",
+                "/opt/stacks/gone",
+                r#"[{"target":"/etc/vector/vector.yaml","mode":420,"uid":0,"gid":0}]"#,
+            )
+            .expect("sembrar manifest");
+        }
+        let gone = HashMap::from([
+            (
+                LABEL_COMPOSE_CONFIG_FILES.to_string(),
+                "/opt/stacks/gone/compose.yaml".to_string(),
+            ),
+            (
+                LABEL_COMPOSE_WORKING_DIR.to_string(),
+                "/opt/stacks/gone".to_string(),
+            ),
+            (LABEL_COMPOSE_PROJECT.to_string(), "vector".to_string()),
+            (LABEL_COMPOSE_SERVICE.to_string(), "vector".to_string()),
+        ]);
+        // Descargas vacías ⇒ Err y el cache no aporta contenido.
+        let engine = FakeEngine::new(fake_inspect(gone.clone()));
+
+        let err = materialize_inline_configs(&engine, "vector", "old", &gone, Some(&pool))
+            .await
+            .expect_err("sin contenido debe ser fail-closed");
+        assert!(
+            err.contains("contenido") || err.contains("download"),
+            "diagnóstico del fallo: {err}"
+        );
+        assert!(
+            engine.uploads.lock().expect("mutex").is_empty(),
+            "no debe subirse ningún tarball"
         );
     }
 
@@ -3524,6 +3954,94 @@ mod tests {
             .expect("fixture id")
     }
 
+    /// Escribe un fichero en el rootfs del contenedor vía archive API (fixture).
+    async fn upload_file_to_fixture(
+        docker: &Docker,
+        name: &str,
+        path: &str,
+        content: &[u8],
+        mode: u32,
+    ) {
+        let mut builder = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_size(content.len() as u64);
+        header.set_mode(mode);
+        header.set_uid(0);
+        header.set_gid(0);
+        header.set_mtime(0);
+        header.set_entry_type(tar::EntryType::Regular);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, path.trim_start_matches('/'), content)
+            .expect("append al tar del fixture");
+        let tar = builder.into_inner().expect("tar del fixture");
+        docker
+            .upload_to_container(
+                name,
+                Some(bollard::container::UploadToContainerOptions {
+                    path: "/".to_string(),
+                    no_overwrite_dir_non_dir: String::new(),
+                }),
+                bytes::Bytes::from(tar),
+            )
+            .await
+            .expect("upload al fixture");
+    }
+
+    /// `(mode, content)` del primer fichero regular descargado del contenedor.
+    async fn download_file_from_fixture(docker: &Docker, name: &str, path: &str) -> (u32, Vec<u8>) {
+        use futures::StreamExt;
+
+        let stream = docker.download_from_container(
+            name,
+            Some(bollard::container::DownloadFromContainerOptions {
+                path: path.to_string(),
+            }),
+        );
+        let mut tarball = Vec::new();
+        let mut stream = std::pin::pin!(stream);
+        while let Some(chunk) = stream.next().await {
+            tarball.extend_from_slice(&chunk.expect("chunk de download"));
+        }
+        let mut archive = tar::Archive::new(&tarball[..]);
+        for entry in archive.entries().expect("tar entries") {
+            let mut entry = entry.expect("tar entry");
+            if entry.header().entry_type().is_file() {
+                let mode = entry.header().mode().expect("modo") & 0o7777;
+                let mut content = Vec::new();
+                std::io::Read::read_to_end(&mut entry, &mut content).expect("leer");
+                return (mode, content);
+            }
+        }
+        panic!("no se descargó ningún fichero regular de '{path}'");
+    }
+
+    /// Stack con `compose.yml` (no `.yaml`) y contenido distinto al del fichero
+    /// real del contenedor, para probar que gana la descarga.
+    fn compose_yml_fixture() -> (tempfile::TempDir, HashMap<String, String>, String) {
+        let root = tempfile::TempDir::new().expect("tempdir");
+        let wd = root.path().join("vector");
+        std::fs::create_dir_all(&wd).expect("wd");
+        std::fs::write(
+            wd.join("compose.yml"),
+            "configs:\n  vectorconf:\n    content: 'from-compose'\nservices:\n  vector:\n    image: alpine\n    configs:\n      - source: vectorconf\n        target: /etc/vector/vector.yaml\n",
+        )
+        .expect("compose.yml");
+        let labels = HashMap::from([
+            (
+                LABEL_COMPOSE_CONFIG_FILES.to_string(),
+                wd.join("compose.yml").display().to_string(),
+            ),
+            (
+                LABEL_COMPOSE_WORKING_DIR.to_string(),
+                wd.display().to_string(),
+            ),
+            (LABEL_COMPOSE_PROJECT.to_string(), "vector".into()),
+            (LABEL_COMPOSE_SERVICE.to_string(), "vector".into()),
+        ]);
+        (root, labels, "/etc/vector/vector.yaml".to_string())
+    }
+
     fn compose_stack_fixture() -> (
         tempfile::TempDir,
         HashMap<String, String>,
@@ -3562,7 +4080,7 @@ mod tests {
         use futures::StreamExt;
 
         let docker = crate::test_support::podman_client();
-        let (root, labels, _target) = compose_stack_fixture();
+        let (_root, labels, _target) = compose_stack_fixture();
         let name = crate::test_support::fixture_name("alloy-it-cic");
         let cid = create_labeled_fixture(&docker, &name, labels.clone()).await;
         let _cleanup = FixtureCleanup {
@@ -3576,7 +4094,7 @@ mod tests {
             &cid,
             "docker.io/library/alpine:3.23",
             None,
-            Some(root.path()),
+            None,
         )
         .await;
         assert!(result.is_ok(), "recreate falló: {result:?}");
@@ -3628,15 +4146,116 @@ mod tests {
         assert!(found_file, "falta vector.yaml tras la recreación");
     }
 
-    /// Fail-closed con daemon: sin stacks_dir la recreación aborta, el
-    /// contenedor original recupera su nombre y sigue corriendo.
+    /// El contenido y el modo REAL se toman del contenedor antiguo (no del
+    /// `content:`/`mode` del compose), aunque el compose use `compose.yml`.
     #[ignore = "requiere daemon de contenedores y red (pull de la imagen de fixture alpine)"]
     #[tokio::test]
-    async fn test_integration_recreate_fail_closed_without_stacks_dir() {
+    async fn test_integration_recreate_preserves_file_from_old_container() {
         let docker = crate::test_support::podman_client();
-        let (root, labels, _target) = compose_stack_fixture();
-        let name = crate::test_support::fixture_name("alloy-it-cic-fc");
+        let (_root, labels, target) = compose_yml_fixture();
+        let name = crate::test_support::fixture_name("alloy-it-cic-dl");
         let cid = create_labeled_fixture(&docker, &name, labels.clone()).await;
+        let _cleanup = FixtureCleanup {
+            docker: docker.clone(),
+            name: name.clone(),
+        };
+        upload_file_to_fixture(&docker, &name, &target, b"from-old\n", 0o644).await;
+
+        let result = recreate_container(
+            &docker,
+            &name,
+            &cid,
+            "docker.io/library/alpine:3.23",
+            None,
+            None,
+        )
+        .await;
+        assert!(result.is_ok(), "recreate falló: {result:?}");
+
+        let (mode, content) = download_file_from_fixture(&docker, &name, &target).await;
+        assert_eq!(content, b"from-old\n", "contenido del contenedor antiguo");
+        assert_eq!(
+            mode, 0o644,
+            "modo real del contenedor, no el 0400 por defecto del compose"
+        );
+    }
+
+    /// Label obsoleto pero manifest cacheado ⇒ la recreación tiene éxito y
+    /// preserva el fichero descargado del contenedor antiguo.
+    #[ignore = "requiere daemon de contenedores y red (pull de la imagen de fixture alpine)"]
+    #[tokio::test]
+    async fn test_integration_recreate_uses_cached_manifest_with_obsolete_label() {
+        let docker = crate::test_support::podman_client();
+        let pool = crate::db::test_pool();
+        let target = "/etc/vector/vector.yaml";
+        {
+            let obj = pool.get().await.expect("conexión de test");
+            let conn = obj.lock().expect("lock");
+            crate::db::upsert_compose_manifest(
+                &conn,
+                "vector",
+                "/opt/stacks/gone",
+                r#"[{"target":"/etc/vector/vector.yaml","mode":420,"uid":0,"gid":0}]"#,
+            )
+            .expect("sembrar manifest");
+        }
+        let labels = HashMap::from([
+            (
+                LABEL_COMPOSE_CONFIG_FILES.to_string(),
+                "/opt/stacks/gone/compose.yaml".to_string(),
+            ),
+            (
+                LABEL_COMPOSE_WORKING_DIR.to_string(),
+                "/opt/stacks/gone".to_string(),
+            ),
+            (LABEL_COMPOSE_PROJECT.to_string(), "vector".to_string()),
+            (LABEL_COMPOSE_SERVICE.to_string(), "vector".to_string()),
+        ]);
+        let name = crate::test_support::fixture_name("alloy-it-cic-cache");
+        let cid = create_labeled_fixture(&docker, &name, labels.clone()).await;
+        let _cleanup = FixtureCleanup {
+            docker: docker.clone(),
+            name: name.clone(),
+        };
+        upload_file_to_fixture(&docker, &name, target, b"cached\n", 0o640).await;
+
+        let result = recreate_container(
+            &docker,
+            &name,
+            &cid,
+            "docker.io/library/alpine:3.23",
+            None,
+            Some(&pool),
+        )
+        .await;
+        assert!(result.is_ok(), "debe usar el manifest cacheado: {result:?}");
+
+        let (mode, content) = download_file_from_fixture(&docker, &name, target).await;
+        assert_eq!(content, b"cached\n");
+        assert_eq!(mode, 0o640);
+    }
+
+    /// Fail-closed con daemon: sin compose localizable y sin cache la
+    /// recreación aborta, el contenedor original recupera su nombre y sigue
+    /// corriendo.
+    #[ignore = "requiere daemon de contenedores y red (pull de la imagen de fixture alpine)"]
+    #[tokio::test]
+    async fn test_integration_recreate_fail_closed_without_compose_or_cache() {
+        let docker = crate::test_support::podman_client();
+        let labels = HashMap::from([
+            (
+                LABEL_COMPOSE_CONFIG_FILES.to_string(),
+                "/opt/stacks/gone/compose.yaml".to_string(),
+            ),
+            (
+                LABEL_COMPOSE_WORKING_DIR.to_string(),
+                "/opt/stacks/gone".to_string(),
+            ),
+            (LABEL_COMPOSE_PROJECT.to_string(), "vector".to_string()),
+            (LABEL_COMPOSE_SERVICE.to_string(), "vector".to_string()),
+        ]);
+        let name = crate::test_support::fixture_name("alloy-it-cic-fc");
+        let cid = create_labeled_fixture(&docker, &name, labels).await;
         let _cleanup = FixtureCleanup {
             docker: docker.clone(),
             name: name.clone(),
@@ -3648,7 +4267,6 @@ mod tests {
             &cid,
             "docker.io/library/alpine:3.23",
             None,
-            // El tempdir existe pero NO se pasa: simula ALLOY_COMPOSE_STACKS_DIR sin configurar.
             None,
         )
         .await;
@@ -3668,6 +4286,5 @@ mod tests {
             Some(true),
             "el original debe seguir corriendo"
         );
-        let _ = root;
     }
 }

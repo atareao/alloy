@@ -1,5 +1,7 @@
 # PLAN-035 — compose-inline-configs (issue #222)
 
+> ⚠️ **Superado por #229 (2026-12-04).** Las menciones a `ALLOY_COMPOSE_STACKS_DIR` y al mount `/stacks:ro` describen el diseño antiguo, ya eliminado. Ver `docs/compose-inline-configs.md`.
+
 **Issue:** https://github.com/atareao/alloy/issues/222 · **Rama:** `feature/compose-inline-configs` (desde `development`) · **Spec:** `openspec/changes/compose-inline-configs/`
 
 ## Objetivo
