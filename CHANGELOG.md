@@ -1,9 +1,25 @@
 # Changelog
+## [0.34.0] - 2026-12-04
+
+### Documentation
+
+- *(deploy)* Corrige el mapeo de roots de stacks (labels internos de Dockge)
+- *(deploy)* Quadlet y README con los roots de stacks read-only
+- *(plans)* Archiva PLAN-036 y actualiza sus referencias
+
+### Features
+
+- *(updates)* Resolución por labels y contenido desde contenedor para configs inline de compose
+- *(updates)* Diagnóstico de resolución de stacks (causa + WARN al arranque)
 ## [0.33.2] - 2026-12-03
 
 ### Bug Fixes
 
 - *(updates)* Evitar cuelgue de check con progreso inicial y timeouts (#225) (#226)
+
+### Miscellaneous Tasks
+
+- Release v0.33.2
 ## [0.33.1] - 2026-12-02
 
 ### Miscellaneous Tasks
