@@ -355,7 +355,7 @@ Alloy ships with a ready-to-use Quadlet file for running as a systemd user servi
 
 ```sh
 # 1. Copy the Quadlet
-cp alloy.container ~/.config/containers/systemd/
+cp alloy.container.example ~/.config/containers/systemd/alloy.container
 
 # 2. Create data directory for persistent state
 mkdir -p ~/.local/share/alloy/data
@@ -373,6 +373,7 @@ journalctl --user -u alloy -f
 
 The Quadlet automatically handles:
 - Docker socket mounting (switch to Podman socket by uncommenting `DOCKER_HOST`)
+- Stack roots mounted read-only at the same host path (plus the Dockge `/opt/stacks` remap) so Docker Compose inline `configs:` survive container recreation
 - Persistent SQLite storage (alerts, history, schedules, settings)
 - Optional custom config via `~/.config/alloy/config.yaml`
 - Restart on failure
