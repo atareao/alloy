@@ -7,7 +7,7 @@
 
 ## Scope / Non-goals
 - Do NOT downgrade `alloy` crate from 0.33.1 to 0.32.0 unless PR #224 requires it.
-- Do NOT delete PLAN-036.md or compose-inline-configs spec unless intentional cleanup.
+- Do NOT delete PLAN-036-ARCHIVED.md or compose-inline-configs spec unless intentional cleanup.
 - Do NOT modify OIDC flow or session cookie signing.
 - Preserve existing behavior for inline compose config materialization.
 
@@ -20,7 +20,7 @@
 - [ ] Clarify which `alloy.container` file is correct vs `alloy.container.example`.
 - [ ] Implement fix(s); re-run CI/tests.
 - [ ] Create `.approved` marker for PR #224 once approved.
-- [ ] Archive/delete obsolete files (PLAN-036, old spec) only if confirmed intentional.
+- [ ] Archive/delete obsolete files (PLAN-036-ARCHIVED, old spec) only if confirmed intentional.
 
 ## Files Changed in PR #224
 - `backend/Cargo.toml` (alloy 0.33.1 → 0.32.0)
@@ -32,7 +32,7 @@
 - `openspec/changes/archive/2026-12-01-compose-inline-configs/proposal.md` (rename)
 - `openspec/changes/archive/2026-12-01-compose-inline-configs/specs/updates/compose-inline-configs/spec.md` (delete)
 - `plans/PLAN-035-ARCHIVED.md` → `plans/PLAN-035.md`
-- `plans/PLAN-036.md` (deleted)
+- `plans/PLAN-036-ARCHIVED.md` (deleted)
 
 ## Tasks
 - [ ] Review PR #224 diff thoroughly.
@@ -46,7 +46,7 @@
 - [ ] Implement fix(s).
 - [ ] After fixes, re-run CI and tests.
 - [ ] Create `.approved` marker for PR #224 once approved.
-- [ ] Archive/delete obsolete files (PLAN-036, old spec) only if confirmed intentional.
+- [ ] Archive/delete obsolete files (PLAN-036-ARCHIVED, old spec) only if confirmed intentional.
 
 ## Risks / Open Questions
 - Why did dependabot bump `alloy` down? Is it a regression?

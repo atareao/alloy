@@ -30,6 +30,7 @@ use crate::models::*;
 use crate::state::{
     http_client, AppState, JwtValidator, OidcMetadata, OidcStates, RolledBackGuard, TerminalFailed,
 };
+use crate::updates::compose_configs;
 use crate::updates::health_guard::restore_guards_from_history;
 use crate::workers::{cleanup_worker, state_worker, update_check_worker, CachedContainers};
 
@@ -247,25 +248,6 @@ async fn main() {
         }
     }
 
-    // Raíz de stacks de Dockge montada read-only dentro de alloy
-    // (`ALLOY_COMPOSE_STACKS_DIR`). Opcional: sin ella, los contenedores de
-    // compose con `configs:` inline fallan la recreación (fail-closed,
-    // issue #222) en vez de arrancar sin su config.
-    let compose_stacks_dir = std::env::var("ALLOY_COMPOSE_STACKS_DIR")
-        .ok()
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty())
-        .map(std::path::PathBuf::from);
-    match compose_stacks_dir.as_deref() {
-        Some(dir) => tracing::info!(
-            "📁 Stacks compose en '{}' (ALLOY_COMPOSE_STACKS_DIR): los configs inline se materializarán al recrear",
-            dir.display()
-        ),
-        None => tracing::warn!(
-            "ALLOY_COMPOSE_STACKS_DIR sin configurar: los contenedores de compose con configs inline fallarán la actualización (fail-closed)"
-        ),
-    }
-
     // Docker connection
     let docker = if let Ok(host) = std::env::var("DOCKER_HOST") {
         tracing::info!("🔌 Conectando a Docker vía DOCKER_HOST: {}", host);
@@ -278,6 +260,35 @@ async fn main() {
     } else {
         bollard::Docker::connect_with_local_defaults().expect("Failed Docker")
     };
+
+    // Diagnóstico de arranque (change compose-configs-diagnostic): un único
+    // WARN si hay contenedores compose en marcha cuyo compose no es
+    // localizable (label obsoleto o root de stacks sin montar). Es sólo
+    // diagnóstico: un fallo al listar no impide el arranque.
+    //
+    // El `list_containers` es one-shot (sólo al arrancar; no hay polling) y el
+    // `summarize_unresolved` posterior hace I/O síncrono de `stat` sobre unos
+    // pocos paths por contenedor: coste pequeño. Si la flota crece, moverlo a
+    // `tokio::task::spawn_blocking` para no bloquear el runtime.
+    let compose_labels: Vec<HashMap<String, String>> = match docker
+        .list_containers(Some(bollard::container::ListContainersOptions::<String> {
+            all: false,
+            ..Default::default()
+        }))
+        .await
+    {
+        Ok(list) => list
+            .into_iter()
+            .filter_map(|container| container.labels)
+            .collect(),
+        Err(e) => {
+            tracing::debug!(
+                "diagnóstico de compose omitido: no se pudieron listar contenedores: {e}"
+            );
+            Vec::new()
+        }
+    };
+    compose_configs::warn_unresolved_stacks(&compose_labels);
 
     // Broadcast channel for container state events
     let (tx, _) = broadcast::channel(128);
@@ -354,7 +365,6 @@ async fn main() {
         tx: tx.clone(),
         oidc_states: Arc::new(Mutex::new(HashMap::new())),
         oidc_metadata,
-        compose_stacks_dir: compose_stacks_dir.clone(),
         jwt_validator,
         update_history: update_history.clone(),
         update_policies: update_policies.clone(),
@@ -394,7 +404,6 @@ async fn main() {
         state.update_in_progress.clone(),
         state.terminal_failed.clone(),
         state.rolled_back.clone(),
-        compose_stacks_dir.clone(),
     ));
     tokio::spawn(oidc_states_cleanup(state.oidc_states.clone()));
     tokio::spawn(cleanup_worker(docker.clone()));

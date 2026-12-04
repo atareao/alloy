@@ -212,6 +212,13 @@ pub(crate) fn apply_schema(conn: &Connection) -> SqlResult<()> {
         CREATE TABLE IF NOT EXISTS container_updating (
             container TEXT PRIMARY KEY
         );
+
+        CREATE TABLE IF NOT EXISTS compose_config_manifests (
+            project      TEXT PRIMARY KEY,
+            dir          TEXT NOT NULL DEFAULT '',
+            targets_json TEXT NOT NULL DEFAULT '[]',
+            updated_at   TEXT NOT NULL DEFAULT (datetime('now'))
+        );
         ",
     )?;
 
@@ -292,6 +299,70 @@ pub fn test_pool_with_max_size(max_size: usize) -> DbPool {
         pool: Some(deadpool_sqlite::PoolConfig::new(max_size)),
     };
     pool_with_schema(config)
+}
+
+// ── compose_config_manifests (manifest de targets inline, issue #229) ──
+
+/// Fila del manifest cacheado de targets inline de un proyecto compose.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComposeManifestRow {
+    /// Directorio del stack la última vez que fue localizable.
+    pub dir: String,
+    /// JSON serializado de `ConfigTarget`s (`[{target,mode,uid,gid}]`).
+    pub targets_json: String,
+}
+
+/// Lee el manifest cacheado de un `project` compose.
+pub fn get_compose_manifest(conn: &Connection, project: &str) -> Option<ComposeManifestRow> {
+    match conn.query_row(
+        "SELECT dir, targets_json FROM compose_config_manifests WHERE project = ?1",
+        params![project],
+        |row| {
+            Ok(ComposeManifestRow {
+                dir: row.get(0)?,
+                targets_json: row.get(1)?,
+            })
+        },
+    ) {
+        Ok(row) => Some(row),
+        Err(rusqlite::Error::QueryReturnedNoRows) => None,
+        Err(e) => {
+            tracing::warn!("compose_config_manifests: fallo leyendo '{project}': {e}");
+            None
+        }
+    }
+}
+
+/// Upsert del manifest cacheado: refresca `dir`, `targets_json` y `updated_at`.
+pub fn upsert_compose_manifest(
+    conn: &Connection,
+    project: &str,
+    dir: &str,
+    targets_json: &str,
+) -> SqlResult<()> {
+    conn.execute(
+        "INSERT INTO compose_config_manifests (project, dir, targets_json, updated_at)
+         VALUES (?1, ?2, ?3, datetime('now'))
+         ON CONFLICT(project) DO UPDATE SET
+             dir = excluded.dir,
+             targets_json = excluded.targets_json,
+             updated_at = datetime('now')",
+        params![project, dir, targets_json],
+    )?;
+    Ok(())
+}
+
+/// Elimina el manifest cacheado de un `project`.
+///
+/// Sin uso en producción todavía (limpieza manual/futura); se mantiene como
+/// parte del contrato del cache y lo cubren los tests.
+#[allow(dead_code)]
+pub fn delete_compose_manifest(conn: &Connection, project: &str) -> SqlResult<()> {
+    conn.execute(
+        "DELETE FROM compose_config_manifests WHERE project = ?1",
+        params![project],
+    )?;
+    Ok(())
 }
 
 // ── Containers ───────────────────────────────────────────────
@@ -2476,5 +2547,51 @@ mod tests {
             journal_mode_warning("wal").is_none(),
             "con WAL activo no debe registrarse ningún aviso"
         );
+    }
+
+    /// RED (#229): upsert + get + delete del manifest de targets inline.
+    #[tokio::test]
+    async fn compose_manifest_upsert_get_delete() {
+        let pool = test_pool_with_max_size(1);
+        let obj = pool.get().await.expect("conexión de test");
+        let conn = obj.lock().expect("lock de conexión");
+
+        assert!(get_compose_manifest(&conn, "matrix").is_none());
+        upsert_compose_manifest(
+            &conn,
+            "matrix",
+            "/home/lorenzo/docker/dockge/stacks/matrix",
+            r#"[{"target":"/app/config.json","mode":644,"uid":0,"gid":0}]"#,
+        )
+        .expect("upsert");
+        let row = get_compose_manifest(&conn, "matrix").expect("manifest cacheado");
+        assert_eq!(row.dir, "/home/lorenzo/docker/dockge/stacks/matrix");
+        assert!(row.targets_json.contains("/app/config.json"));
+
+        delete_compose_manifest(&conn, "matrix").expect("delete");
+        assert!(get_compose_manifest(&conn, "matrix").is_none());
+    }
+
+    /// RED (#229): un nuevo upsert refresca dir y targets (no duplica filas).
+    #[tokio::test]
+    async fn compose_manifest_upsert_refreshes_existing_row() {
+        let pool = test_pool_with_max_size(1);
+        let obj = pool.get().await.expect("conexión de test");
+        let conn = obj.lock().expect("lock de conexión");
+
+        upsert_compose_manifest(&conn, "vector", "/viejo", "[]").expect("primer upsert");
+        upsert_compose_manifest(&conn, "vector", "/nuevo", r#"[{"target":"/a"}]"#)
+            .expect("segundo upsert");
+        let row = get_compose_manifest(&conn, "vector").expect("manifest");
+        assert_eq!(row.dir, "/nuevo");
+        assert_eq!(row.targets_json, r#"[{"target":"/a"}]"#);
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM compose_config_manifests WHERE project = 'vector'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("count");
+        assert_eq!(count, 1, "project es PK: no debe duplicar filas");
     }
 }

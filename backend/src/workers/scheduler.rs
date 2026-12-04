@@ -4,7 +4,6 @@ use bollard::{
 };
 use chrono::Timelike;
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
@@ -36,7 +35,6 @@ pub async fn update_check_worker(
     update_in_progress: Arc<Mutex<HashSet<String>>>,
     terminal_failed: TerminalFailed,
     rolled_back: RolledBackGuard,
-    compose_stacks_dir: Option<PathBuf>,
 ) {
     // Manifiestos degradados ya aplicados por contenedor. Evita reaplicar una
     // actualización degradada para el mismo manifest en ciclos sucesivos
@@ -331,7 +329,7 @@ pub async fn update_check_worker(
                             interval_secs,
                             health_window,
                             policy.rollback_on_failure,
-                            compose_stacks_dir.as_deref(),
+                            Some(&db_pool),
                         )
                         .await;
                         match guard {
@@ -485,7 +483,7 @@ pub async fn update_check_worker(
                             interval_secs,
                             health_window,
                             policy.rollback_on_failure,
-                            compose_stacks_dir.as_deref(),
+                            Some(&db_pool),
                         )
                         .await
                         .map_err(|e| e.to_string())
