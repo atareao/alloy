@@ -39,8 +39,8 @@ terceros y es incorrecto como guía (el Dockge del usuario vive en
 
 ## Criterios de aceptación
 
-- [ ] El `WARN` no contiene `/home/<usuario>/...`.
-- [ ] Mantiene `unresolved/compose_containers`, hasta 3 prefijos y un único `WARN`.
-- [ ] Silencio cuando `compose_containers == 0` o `unresolved == 0`.
-- [ ] `cargo test` y `just check` verdes en CLI.
-- [ ] Spec archivada y plan renombrado a `PLAN-039-ARCHIVED.md` al cerrar.
+- [x] El `WARN` no contiene `/home/<usuario>/...`.
+- [x] Mantiene `unresolved/compose_containers`, hasta 3 prefijos y un único `WARN`.
+- [x] Silencio cuando `compose_containers == 0` o `unresolved == 0`.
+- [x] `cargo test` y `just check` verdes en CLI.
+- [x] Spec archivada y plan renombrado a `PLAN-039-ARCHIVED.md` al cerrar.
