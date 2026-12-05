@@ -17,4 +17,4 @@
 
 ## Cierre
 
-- [ ] PR a `develop` (`🧹 chore(...)`, `Closes #246`); archivar change y plan.
+- [x] PR a `develop` (`🧹 chore(...)`, `Closes #246`); archivar change y plan.
