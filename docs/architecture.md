@@ -140,6 +140,8 @@ Cada uno usa `BroadcastStream` wrapping un `broadcast::Receiver`. La autenticaci
 
 - **No hay JWT simple** — no existe `POST /api/login`
 - **OIDC es obligatorio**: se requieren `OIDC_ISSUER_URL`, `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET`, `OIDC_REDIRECT_URL`
+- **Fail-fast al arranque**: `Config::missing_required_oidc()` (`config.rs`) valida que los cuatro no estén ausentes **ni vacíos/solo espacios**; si falta alguno, `main.rs` registra un error nombrando las variables y aborta con `exit(1)` antes del discovery (evita arrancar con secreto vacío y fallar en cerrado en cada request)
+- **Alcance de la validación**: se valida el valor *efectivo*; si un secreto de Podman montado está vacío, `read_secret` cae al env var y se usa ese valor. `OIDC_REDIRECT_URL` solo se lee del entorno (sin secretos).
 - **Discovery**: obtiene metadata via `{issuer}/.well-known/openid-configuration`
 - **JWKS validation**: descarga claves de `{issuer}/.well-known/jwks.json` y valida tokens con RSA256
 - **Auth code flow**: `GET /api/auth/login` → redirect al provider → callback → sesión vía cookie firmada

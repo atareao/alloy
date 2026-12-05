@@ -166,6 +166,18 @@ async fn main() {
     // Initialize SQLite database
     let config = Config::load();
 
+    // ═══════════════════════════════════════════════════════
+    // OIDC is REQUIRED — no fallback to simple JWT
+    // ═══════════════════════════════════════════════════════
+    let missing_oidc = config.missing_required_oidc();
+    if !missing_oidc.is_empty() {
+        tracing::error!(
+            "❌ OIDC configuration required and non-empty; missing or blank: {}",
+            missing_oidc.join(", ")
+        );
+        std::process::exit(1);
+    }
+
     let db_pool = database::init_db("data/alloy.db")
         .await
         .expect("❌ Failed to initialize database");
@@ -193,19 +205,6 @@ async fn main() {
         ))
     };
 
-    // ═══════════════════════════════════════════════════════
-    // OIDC is REQUIRED — no fallback to simple JWT
-    // ═══════════════════════════════════════════════════════
-    if config.oidc_issuer_url.is_none()
-        || config.oidc_client_id.is_none()
-        || config.oidc_client_secret.is_none()
-        || config.oidc_redirect_url.is_none()
-    {
-        tracing::error!(
-            "❌ OIDC configuration required. Set all: OIDC_ISSUER_URL, OIDC_CLIENT_ID, OIDC_CLIENT_SECRET, OIDC_REDIRECT_URL"
-        );
-        std::process::exit(1);
-    }
     tracing::info!(
         "🔐 OIDC: issuer={}, client_id={}",
         config.oidc_issuer(),
