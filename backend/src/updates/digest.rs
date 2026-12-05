@@ -1,4 +1,5 @@
 use crate::state::http_client;
+use crate::updates::registry_auth::{self, RegistryCredentials};
 use bollard::Docker;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
@@ -40,6 +41,10 @@ struct CachedToken {
 }
 
 /// Cache tokens per registry to avoid redundant auth requests.
+///
+/// The cache key includes the `token_url`, the `repo` and the **username** (not
+/// the password). A password rotation for the same user therefore keeps reusing
+/// the previously issued token until it expires (up to 5 minutes).
 fn token_cache() -> &'static Mutex<HashMap<String, CachedToken>> {
     static CACHE: OnceLock<Mutex<HashMap<String, CachedToken>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
@@ -363,6 +368,8 @@ async fn resolve_remote_digest(
     let repo = parsed.repo.clone();
     let tag = parsed.tag.clone();
 
+    let creds = registry_auth::credentials_for_registry(&registry_host);
+
     tracing::info!(
         "check_remote_digest: image={} registry={} repo={} tag={}",
         image_full,
@@ -383,10 +390,16 @@ async fn resolve_remote_digest(
                 tag,
                 token_url
             );
-            let token = fetch_token(client, &token_url, &repo, &tag).await?;
-            let (manifest_digest, config_digest) =
-                fetch_manifest_digests(client, "registry-1.docker.io", &repo, &tag, Some(&token))
-                    .await?;
+            let token = fetch_token(client, &token_url, &repo, &tag, creds.as_ref()).await?;
+            let (manifest_digest, config_digest) = fetch_manifest_digests(
+                client,
+                "registry-1.docker.io",
+                &repo,
+                &tag,
+                Some(&token),
+                creds.as_ref(),
+            )
+            .await?;
             DigestResolution::Resolved {
                 manifest_digest,
                 config_digest,
@@ -404,9 +417,16 @@ async fn resolve_remote_digest(
                 tag,
                 token_url
             );
-            let token = fetch_token(client, &token_url, &repo, &tag).await?;
-            let (manifest_digest, config_digest) =
-                fetch_manifest_digests(client, "ghcr.io", &repo, &tag, Some(&token)).await?;
+            let token = fetch_token(client, &token_url, &repo, &tag, creds.as_ref()).await?;
+            let (manifest_digest, config_digest) = fetch_manifest_digests(
+                client,
+                "ghcr.io",
+                &repo,
+                &tag,
+                Some(&token),
+                creds.as_ref(),
+            )
+            .await?;
             DigestResolution::Resolved {
                 manifest_digest,
                 config_digest,
@@ -422,7 +442,13 @@ async fn resolve_remote_digest(
                     tag,
                     other
                 );
-                match d.inspect_registry_image(tag_ref(image_full), None).await {
+                match d
+                    .inspect_registry_image(
+                        tag_ref(image_full),
+                        registry_auth::to_docker_credentials(creds.as_ref(), &registry_host),
+                    )
+                    .await
+                {
                     Ok(dist) => {
                         if let Some(manifest_digest) = dist.descriptor.digest {
                             tracing::info!(
@@ -438,6 +464,7 @@ async fn resolve_remote_digest(
                                 &repo,
                                 &manifest_digest,
                                 None,
+                                creds.as_ref(),
                             )
                             .await
                             {
@@ -455,6 +482,7 @@ async fn resolve_remote_digest(
                                         other,
                                         &repo,
                                         &manifest_digest,
+                                        creds.as_ref(),
                                     )
                                     .await
                                     {
@@ -505,7 +533,7 @@ async fn resolve_remote_digest(
             }
 
             // Fallback: HTTP probe + auth flow using fetch_manifest_with_auth
-            match fetch_manifest_with_auth(client, other, &repo, &tag).await {
+            match fetch_manifest_with_auth(client, other, &repo, &tag, creds.as_ref()).await {
                 Ok((resp, manifest_digest)) => {
                     let body: serde_json::Value = resp
                         .json()
@@ -549,8 +577,14 @@ async fn resolve_remote_digest(
                             .and_then(|m| m["digest"].as_str())
                             .ok_or_else(|| "no suitable platform manifest".to_string())?;
 
-                        let (plat_resp, plat_manifest_digest) =
-                            fetch_manifest_with_auth(client, other, &repo, amd64_digest).await?;
+                        let (plat_resp, plat_manifest_digest) = fetch_manifest_with_auth(
+                            client,
+                            other,
+                            &repo,
+                            amd64_digest,
+                            creds.as_ref(),
+                        )
+                        .await?;
                         let plat_body: serde_json::Value = plat_resp
                             .json()
                             .await
@@ -600,6 +634,21 @@ fn parse_realm(auth_header: &str) -> Option<String> {
     None
 }
 
+/// Construye la URL del endpoint de token.
+///
+/// Usa el `realm` del challenge cuando existe; si falta, cae a
+/// `{base}/token` (host del registry). Añade `service` y el `scope` de pull.
+fn token_url_for(realm: Option<&str>, base: &str, registry_host: &str, repo: &str) -> String {
+    let realm = match realm {
+        Some(realm) => realm.to_string(),
+        None => format!("{}/token", base),
+    };
+    format!(
+        "{}?service={}&scope=repository:{}:pull",
+        realm, registry_host, repo
+    )
+}
+
 /// Maximum number of retries for transient token-endpoint failures (Issue #225).
 ///
 /// Kept at 3 so the backoff budget (2 + 4 + 8 = 14s) fits inside
@@ -629,6 +678,7 @@ async fn fetch_token(
     token_url: &str,
     repo: &str,
     tag: &str,
+    creds: Option<&RegistryCredentials>,
 ) -> Result<String, String> {
     tracing::debug!(
         "fetch_token [{}:{}]: obteniendo token desde {}",
@@ -636,8 +686,10 @@ async fn fetch_token(
         tag,
         token_url
     );
-    // Check cache first — tokens are valid for 5 minutes
-    let cache_key = format!("{}:{}", token_url, repo);
+    // Check cache first — tokens are valid for 5 minutes. The username is part
+    // of the key so different users never reuse each other's token.
+    let cache_username = creds.map(|c| c.username.as_str()).unwrap_or("");
+    let cache_key = format!("{}:{}:{}", token_url, repo, cache_username);
     {
         let cache = token_cache().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(cached) = cache.get(&cache_key) {
@@ -651,7 +703,11 @@ async fn fetch_token(
     // backoff + jitter (Issue #225). Non-429 HTTP errors fail fast.
     let mut attempt: u32 = 0;
     let token_resp = loop {
-        match client.get(token_url).send().await {
+        let mut req = client.get(token_url);
+        if let Some(c) = creds {
+            req = req.basic_auth(c.username.as_str(), Some(c.password.as_str()));
+        }
+        match req.send().await {
             Ok(resp) if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS => {
                 if attempt >= TOKEN_MAX_RETRIES {
                     let status = resp.status();
@@ -717,7 +773,27 @@ async fn fetch_token(
             .chars()
             .take(300)
             .collect();
-        let msg = format!("token status: {} preview: {}", status, preview);
+        let msg = match creds {
+            // Never echo the password: only the username is surfaced, and the
+            // wording avoids the literal "token" so a password that happens to
+            // be that word cannot leak into the message.
+            Some(c) => format!(
+                "credenciales rechazadas por el registry (status {}, usuario '{}'): \
+                 comprobar las credenciales; preview: {}",
+                status, c.username, preview
+            ),
+            None if status == reqwest::StatusCode::UNAUTHORIZED
+                || status == reqwest::StatusCode::FORBIDDEN =>
+            {
+                format!(
+                    "token status: {} preview: {} — no hay credenciales para este registry; \
+                     configura una de: DOCKER_CONFIG, $HOME/.docker/config.json, \
+                     /root/.docker/config.json, /run/secrets/alloy-registry-auth",
+                    status, preview
+                )
+            }
+            None => format!("token status: {} preview: {}", status, preview),
+        };
         tracing::warn!("fetch_token [{}:{}]: {}", repo, tag, msg);
         return Err(msg);
     }
@@ -768,11 +844,10 @@ async fn fetch_manifest_digests(
     repo: &str,
     reference: &str,
     token: Option<&str>,
+    creds: Option<&RegistryCredentials>,
 ) -> Result<(String, String), String> {
-    let manifest_url = format!(
-        "https://{}/v2/{}/manifests/{}",
-        registry_host, repo, reference
-    );
+    let base = endpoint_base(registry_host);
+    let manifest_url = format!("{}/v2/{}/manifests/{}", base, repo, reference);
     tracing::debug!(
         "fetch_manifest_digests [{}:{}]: consultando manifiesto en {}",
         repo,
@@ -781,11 +856,19 @@ async fn fetch_manifest_digests(
     );
 
     // Fetch manifest with retry on 429 (rate limit)
-    let manifest_resp = {
+    let (manifest_resp, chain_token) = {
         let mut last_resp = fetch_manifest(client, &manifest_url, token).await?;
         let mut status = last_resp.status();
+        let mut chain_token: Option<String> = None;
 
-        if status == 429 {
+        if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+            // Token (if any) was not enough: run the shared auth chain.
+            let (resp, tok) =
+                authenticated_manifest(client, registry_host, repo, reference, creds).await?;
+            last_resp = resp;
+            chain_token = tok;
+            status = last_resp.status();
+        } else if status == 429 {
             for attempt in 1..=2 {
                 let delay_secs = 2u64 * attempt;
                 tracing::warn!(
@@ -814,7 +897,7 @@ async fn fetch_manifest_digests(
             return Err(format!("manifest status: {}", status));
         }
 
-        last_resp
+        (last_resp, chain_token)
     };
 
     let manifest_digest = extract_manifest_digest(&manifest_resp)
@@ -874,20 +957,30 @@ async fn fetch_manifest_digests(
             .and_then(|m| m["digest"].as_str())
             .ok_or_else(|| "no suitable platform manifest".to_string())?;
 
-        let plat_url = format!(
-            "https://{}/v2/{}/manifests/{}",
-            registry_host, repo, amd64_digest
-        );
+        let plat_url = format!("{}/v2/{}/manifests/{}", base, repo, amd64_digest);
         tracing::debug!(
             "fetch_manifest_digests [{}:{}]: consultando manifiesto de plataforma en {}",
             repo,
             reference,
             plat_url
         );
-        let plat_resp = fetch_manifest(client, &plat_url, token).await?;
-        if !plat_resp.status().is_success() {
-            return Err(format!("platform manifest status: {}", plat_resp.status()));
-        }
+        // Reuse the token obtained by the auth chain; if the probe was already
+        // authenticated (no challenge), re-run the chain for the sub-manifest.
+        let plat_resp = match chain_token.as_deref() {
+            Some(tok) => {
+                let resp = fetch_manifest(client, &plat_url, Some(tok)).await?;
+                if !resp.status().is_success() {
+                    return Err(format!("platform manifest status: {}", resp.status()));
+                }
+                resp
+            }
+            None => {
+                let (resp, _) =
+                    authenticated_manifest(client, registry_host, repo, amd64_digest, creds)
+                        .await?;
+                resp
+            }
+        };
         let plat_body: serde_json::Value = plat_resp
             .json()
             .await
@@ -910,6 +1003,90 @@ async fn fetch_manifest_digests(
     Ok((manifest_digest, config_digest))
 }
 
+/// Returns the base URL for a registry host.
+///
+/// In production a registry host never carries a scheme, so `https://` is
+/// always assumed. Tests inject an explicit `http://<addr>` (local axum mock),
+/// which is honoured only under `#[cfg(test)]` and used verbatim with any
+/// trailing slash trimmed.
+fn endpoint_base(host: &str) -> String {
+    #[cfg(test)]
+    {
+        if host.contains("://") {
+            return host.trim_end_matches('/').to_string();
+        }
+    }
+    format!("https://{}", host)
+}
+
+/// Single authentication chain reused by every manifest entry point:
+/// probe → 401/403 → parse challenge → fetch token (with creds) → retry Bearer.
+///
+/// Returns the successful manifest response together with the token actually
+/// used (`None` when the probe already succeeded with 200 and no challenge, so
+/// a follow-up sub-manifest request can reuse the same token).
+async fn authenticated_manifest(
+    client: &reqwest::Client,
+    registry_host: &str,
+    repo: &str,
+    reference: &str,
+    creds: Option<&RegistryCredentials>,
+) -> Result<(reqwest::Response, Option<String>), String> {
+    let base = endpoint_base(registry_host);
+    let probe_url = format!("{}/v2/{}/manifests/{}", base, repo, reference);
+    tracing::debug!(
+        "authenticated_manifest [{}:{}]: registry={} probe_url={}",
+        repo,
+        reference,
+        registry_host,
+        probe_url
+    );
+
+    let probe = fetch_manifest(client, &probe_url, None).await?;
+    let status = probe.status();
+
+    if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+        // Parse Www-Authenticate to find the real token endpoint.
+        let auth_header = probe
+            .headers()
+            .get("www-authenticate")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        tracing::warn!(
+            "authenticated_manifest [{}:{}]: registry={} requiere auth, Www-Authenticate={:?}",
+            repo,
+            reference,
+            registry_host,
+            auth_header
+        );
+
+        let realm = parse_realm(auth_header);
+        let token_url = token_url_for(realm.as_deref(), &base, registry_host, repo);
+        tracing::info!(
+            "authenticated_manifest [{}:{}]: realm={:?} token_url={}",
+            repo,
+            reference,
+            realm,
+            token_url
+        );
+        let token = fetch_token(client, &token_url, repo, reference, creds).await?;
+
+        // Retry with the bearer token.
+        let auth_resp = fetch_manifest(client, &probe_url, Some(&token)).await?;
+        if !auth_resp.status().is_success() {
+            return Err(format!(
+                "manifest status after auth: {}",
+                auth_resp.status()
+            ));
+        }
+        Ok((auth_resp, Some(token)))
+    } else if status.is_success() {
+        Ok((probe, None))
+    } else {
+        Err(format!("manifest status: {}", status))
+    }
+}
+
 /// Fetch manifest response from registry, handling auth if needed.
 ///
 /// 1. Probes `GET /v2/{repo}/manifests/{reference}` without auth
@@ -920,70 +1097,18 @@ async fn fetch_manifest_with_auth(
     registry_host: &str,
     repo: &str,
     reference: &str,
+    creds: Option<&RegistryCredentials>,
 ) -> Result<(reqwest::Response, String), String> {
-    let probe_url = format!(
-        "https://{}/v2/{}/manifests/{}",
-        registry_host, repo, reference
-    );
-    tracing::debug!(
-        "fetch_manifest_with_auth [{}:{}]: registry={} probe_url={}",
-        repo,
-        reference,
-        registry_host,
-        probe_url
-    );
-
-    let probe = fetch_manifest(client, &probe_url, None).await?;
-    let status = probe.status();
-
-    if status == 401 || status == 403 {
-        // Parse Www-Authenticate to find the real token endpoint.
-        let auth_header = probe
-            .headers()
-            .get("www-authenticate")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        tracing::warn!(
-            "fetch_manifest_with_auth [{}:{}]: registry={} requiere auth, Www-Authenticate={:?}",
-            repo,
-            reference,
-            registry_host,
-            auth_header
-        );
-
-        let realm =
-            parse_realm(auth_header).unwrap_or_else(|| format!("https://{}/token", registry_host));
-        let token_url = format!(
-            "{}?service={}&scope=repository:{}:pull",
-            realm, registry_host, repo
-        );
-        tracing::info!(
-            "fetch_manifest_with_auth [{}:{}]: realm={} token_url={}",
-            repo,
-            reference,
-            realm,
-            token_url
-        );
-        let token = fetch_token(client, &token_url, repo, reference).await?;
-
-        // Retry with auth token
-        let auth_resp = fetch_manifest(client, &probe_url, Some(&token)).await?;
-        if !auth_resp.status().is_success() {
-            return Err(format!(
-                "manifest status after auth: {}",
-                auth_resp.status()
-            ));
+    let auth_used = creds.is_some();
+    let (resp, _) = authenticated_manifest(client, registry_host, repo, reference, creds).await?;
+    let manifest_digest = extract_manifest_digest(&resp).ok_or_else(|| {
+        if auth_used {
+            "no docker-content-digest header after auth".to_string()
+        } else {
+            "no docker-content-digest header".to_string()
         }
-        let manifest_digest = extract_manifest_digest(&auth_resp)
-            .ok_or_else(|| "no docker-content-digest header after auth".to_string())?;
-        Ok((auth_resp, manifest_digest))
-    } else if status.is_success() {
-        let manifest_digest = extract_manifest_digest(&probe)
-            .ok_or_else(|| "no docker-content-digest header".to_string())?;
-        Ok((probe, manifest_digest))
-    } else {
-        Err(format!("manifest status: {}", status))
-    }
+    })?;
+    Ok((resp, manifest_digest))
 }
 
 /// Realiza la petición GET al manifiesto con los Accept headers adecuados,
@@ -1409,8 +1534,6 @@ mod tests {
 
     /// S4: `fetch_token` debe reintentar con backoff exponencial + jitter
     /// ante HTTP 429 y acabar devolviendo el token.
-    ///
-    /// RED: hoy no hay reintentos; el primer 429 devuelve `Err` de inmediato.
     #[tokio::test]
     async fn test_fetch_token_retry_on_429() {
         use axum::{http::StatusCode, routing::get, Router};
@@ -1453,7 +1576,7 @@ mod tests {
 
         let outcome = tokio::time::timeout(
             std::time::Duration::from_secs(90),
-            fetch_token(&client, &token_url, &repo, "latest"),
+            fetch_token(&client, &token_url, &repo, "latest", None),
         )
         .await;
 
@@ -1558,5 +1681,553 @@ mod tests {
                  global ({DIGEST_TIMEOUT:?}) que cubra `acquire()` (S5)"
             ),
         }
+    }
+
+    // ── registry-auth-digest: token exchange autenticado ─────────────
+
+    fn test_creds(username: &str, password: &str) -> RegistryCredentials {
+        RegistryCredentials {
+            username: username.to_string(),
+            password: password.to_string(),
+        }
+    }
+
+    /// 10. Con credenciales, `fetch_token` envía `Authorization: Basic ...`.
+    #[tokio::test]
+    async fn test_fetch_token_sends_basic_auth() {
+        use axum::{
+            http::{header, HeaderMap, StatusCode},
+            routing::get,
+            Router,
+        };
+        use std::sync::{Arc, Mutex};
+
+        let seen: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let seen_handler = seen.clone();
+        let app = Router::new().route(
+            "/token",
+            get(move |headers: HeaderMap| {
+                let seen = seen_handler.clone();
+                async move {
+                    let auth = headers
+                        .get(header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .map(|s| s.to_string());
+                    let ok = auth.as_deref().is_some_and(|a| a.starts_with("Basic "));
+                    *seen.lock().unwrap_or_else(|e| e.into_inner()) = auth;
+                    if ok {
+                        (StatusCode::OK, r#"{"token":"basic-token"}"#)
+                    } else {
+                        (StatusCode::UNAUTHORIZED, r#"{"errors":[]}"#)
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock token server");
+        let addr = listener.local_addr().expect("mock server addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::new();
+        let token_url = format!(
+            "http://{}/token?service=test&scope=repository:test:pull",
+            addr
+        );
+        let repo = format!("red-basic-auth-{}", std::process::id());
+        let creds = test_creds("user", "token");
+
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            fetch_token(&client, &token_url, &repo, "latest", Some(&creds)),
+        )
+        .await;
+
+        server.abort();
+
+        let token = outcome
+            .expect("fetch_token debe completar dentro de 30s")
+            .expect("fetch_token debe aceptar credenciales y obtener el token");
+        assert_eq!(token, "basic-token");
+
+        let seen = seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        assert!(
+            seen.as_deref().is_some_and(|a| a.starts_with("Basic ")),
+            "la petición de token debe incluir Authorization: Basic ... (visto: {seen:?})"
+        );
+    }
+
+    /// 11. Sin credenciales, la ruta anónima no envía `Authorization`.
+    #[tokio::test]
+    async fn test_fetch_token_anonymous_sends_no_authorization() {
+        use axum::{
+            http::{header, HeaderMap, StatusCode},
+            routing::get,
+            Router,
+        };
+        use std::sync::{Arc, Mutex};
+
+        let seen: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let seen_handler = seen.clone();
+        let app = Router::new().route(
+            "/token",
+            get(move |headers: HeaderMap| {
+                let seen = seen_handler.clone();
+                async move {
+                    let auth = headers
+                        .get(header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .map(|s| s.to_string());
+                    let anon = auth.is_none();
+                    *seen.lock().unwrap_or_else(|e| e.into_inner()) = auth;
+                    if anon {
+                        (StatusCode::OK, r#"{"token":"anon-token"}"#)
+                    } else {
+                        (StatusCode::BAD_REQUEST, r#"{"errors":[]}"#)
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock token server");
+        let addr = listener.local_addr().expect("mock server addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::new();
+        let token_url = format!(
+            "http://{}/token?service=test&scope=repository:test:pull",
+            addr
+        );
+        let repo = format!("red-anon-{}", std::process::id());
+
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            fetch_token(&client, &token_url, &repo, "latest", None),
+        )
+        .await;
+
+        server.abort();
+
+        let token = outcome
+            .expect("fetch_token debe completar dentro de 30s")
+            .expect("la ruta anónima debe obtener el token");
+        assert_eq!(token, "anon-token");
+
+        let seen = seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        assert!(
+            seen.is_none(),
+            "la ruta anónima no debe enviar Authorization (visto: {seen:?})"
+        );
+    }
+
+    /// 12. Con credenciales y 401, el error es accionable y no filtra el password.
+    #[tokio::test]
+    async fn test_fetch_token_rejected_credentials_message() {
+        use axum::{http::StatusCode, routing::get, Router};
+
+        let app = Router::new().route(
+            "/token",
+            get(|| async {
+                (
+                    StatusCode::UNAUTHORIZED,
+                    r#"{"errors":[{"code":"UNAUTHORIZED"}]}"#,
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock token server");
+        let addr = listener.local_addr().expect("mock server addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::new();
+        let token_url = format!(
+            "http://{}/token?service=test&scope=repository:test:pull",
+            addr
+        );
+        let repo = format!("red-rejected-{}", std::process::id());
+        let creds = test_creds("user", "s3cr3t");
+
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            fetch_token(&client, &token_url, &repo, "latest", Some(&creds)),
+        )
+        .await;
+
+        server.abort();
+
+        let err = outcome
+            .expect("fetch_token debe completar dentro de 30s")
+            .expect_err("con credenciales y 401 fetch_token debe devolver Err");
+        assert!(
+            err.contains("credenciales rechazadas"),
+            "el error debe indicar credenciales rechazadas: {err}"
+        );
+        assert!(
+            err.contains("user"),
+            "el error debe incluir el nombre de usuario: {err}"
+        );
+        assert!(
+            !err.contains("s3cr3t"),
+            "el error no debe filtrar el password: {err}"
+        );
+    }
+
+    /// 13. Sin credenciales y 401, el error enumera las fuentes configurables.
+    #[tokio::test]
+    async fn test_fetch_token_missing_credentials_hint() {
+        use axum::{http::StatusCode, routing::get, Router};
+
+        let app = Router::new().route(
+            "/token",
+            get(|| async {
+                (
+                    StatusCode::UNAUTHORIZED,
+                    r#"{"errors":[{"code":"UNAUTHORIZED"}]}"#,
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock token server");
+        let addr = listener.local_addr().expect("mock server addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::new();
+        let token_url = format!(
+            "http://{}/token?service=test&scope=repository:test:pull",
+            addr
+        );
+        let repo = format!("red-missing-hint-{}", std::process::id());
+
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            fetch_token(&client, &token_url, &repo, "latest", None),
+        )
+        .await;
+
+        server.abort();
+
+        let err = outcome
+            .expect("fetch_token debe completar dentro de 30s")
+            .expect_err("sin credenciales y 401 fetch_token debe devolver Err");
+        assert!(
+            err.contains("DOCKER_CONFIG"),
+            "el error debe mencionar DOCKER_CONFIG: {err}"
+        );
+        assert!(
+            err.contains("/run/secrets/alloy-registry-auth"),
+            "el error debe mencionar el secreto Podman: {err}"
+        );
+    }
+
+    /// 14. La caché de tokens está separada por usuario (mismo `token_url`+`repo`).
+    #[tokio::test]
+    async fn test_token_cache_isolated_per_user() {
+        use axum::{http::StatusCode, routing::get, Router};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_handler = hits.clone();
+        let app = Router::new().route(
+            "/token",
+            get(move || {
+                let hits = hits_handler.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    (StatusCode::OK, r#"{"token":"fixed-token"}"#)
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock token server");
+        let addr = listener.local_addr().expect("mock server addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::new();
+        let token_url = format!(
+            "http://{}/token?service=test&scope=repository:test:pull",
+            addr
+        );
+        let repo = format!("red-cache-per-user-{}", std::process::id());
+        let creds_a = test_creds("alice", "pw-a");
+        let creds_b = test_creds("bob", "pw-b");
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            fetch_token(&client, &token_url, &repo, "latest", Some(&creds_a)),
+        )
+        .await
+        .expect("primera llamada dentro de 30s")
+        .expect("primera llamada debe obtener token");
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            fetch_token(&client, &token_url, &repo, "latest", Some(&creds_b)),
+        )
+        .await
+        .expect("segunda llamada dentro de 30s")
+        .expect("segunda llamada debe obtener token");
+
+        server.abort();
+
+        assert!(
+            hits.load(Ordering::SeqCst) >= 2,
+            "cada usuario debe hacer su propio intercambio de token (hits={})",
+            hits.load(Ordering::SeqCst)
+        );
+    }
+
+    /// 15. Registro que exige challenge Bearer: `fetch_manifest_digests` con
+    ///     `creds` recorre probe → 401 → token (Basic) → retry Bearer y obtiene
+    ///     el manifest digest y el config digest.
+    #[tokio::test]
+    async fn test_manifest_digests_uses_credentials_on_challenge() {
+        use axum::{
+            http::{header, HeaderMap, HeaderValue, StatusCode},
+            routing::get,
+            Router,
+        };
+
+        const MANIFEST_DIGEST: &str = "sha256:aaaa1111";
+        const CONFIG_DIGEST: &str = "sha256:bbbb2222";
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock registry");
+        let addr = listener.local_addr().expect("mock server addr");
+        let token_realm = format!("http://{}/token", addr);
+
+        let token_route = get(|headers: HeaderMap| async move {
+            let auth = headers
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            if auth.starts_with("Basic ") {
+                (StatusCode::OK, r#"{"token":"chal-token"}"#)
+            } else {
+                (StatusCode::UNAUTHORIZED, r#"{"errors":[]}"#)
+            }
+        });
+
+        let manifests_route = get(move |headers: HeaderMap| {
+            let token_realm = token_realm.clone();
+            async move {
+                let auth = headers
+                    .get(header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                if auth == "Bearer chal-token" {
+                    let mut resp_headers = HeaderMap::new();
+                    resp_headers.insert(
+                        "docker-content-digest",
+                        HeaderValue::from_static(MANIFEST_DIGEST),
+                    );
+                    (
+                        StatusCode::OK,
+                        resp_headers,
+                        format!(
+                            r#"{{"config":{{"digest":"{}","mediaType":"application/vnd.docker.container.image.v1+json"}}}}"#,
+                            CONFIG_DIGEST
+                        ),
+                    )
+                } else {
+                    let mut resp_headers = HeaderMap::new();
+                    resp_headers.insert(
+                        "www-authenticate",
+                        HeaderValue::from_str(&format!(
+                            "Bearer realm=\"{}\",service=\"mock\"",
+                            token_realm
+                        ))
+                        .expect("header válido"),
+                    );
+                    (StatusCode::UNAUTHORIZED, resp_headers, String::new())
+                }
+            }
+        });
+
+        let app = Router::new()
+            .route("/token", token_route)
+            .route("/v2/{repo}/manifests/{tag}", manifests_route);
+
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::new();
+        let repo = format!("green-challenge-{}", std::process::id());
+        let registry = format!("http://{}", addr);
+        let creds = test_creds("user", "token");
+
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            fetch_manifest_digests(&client, &registry, &repo, "latest", None, Some(&creds)),
+        )
+        .await;
+
+        server.abort();
+
+        let (manifest_digest, config_digest) = outcome
+            .expect("fetch_manifest_digests debe completar dentro de 30s")
+            .expect("debe autenticarse con las credenciales y obtener los digests");
+        assert_eq!(manifest_digest, MANIFEST_DIGEST);
+        assert_eq!(config_digest, CONFIG_DIGEST);
+    }
+
+    /// 16. `token_url_for` cae a `{base}/token` cuando el challenge no trae
+    ///     `realm`, y usa el `realm` tal cual cuando existe.
+    #[test]
+    fn test_token_url_for_falls_back_to_base_token() {
+        let url = token_url_for(
+            None,
+            "https://registry.example",
+            "registry.example",
+            "lib/x",
+        );
+        assert_eq!(
+            url,
+            "https://registry.example/token?service=registry.example&scope=repository:lib/x:pull"
+        );
+
+        let url = token_url_for(
+            Some("https://auth.example/token"),
+            "https://registry.example",
+            "registry.example",
+            "lib/x",
+        );
+        assert_eq!(
+            url,
+            "https://auth.example/token?service=registry.example&scope=repository:lib/x:pull"
+        );
+    }
+
+    /// 17. La rama manifest-list reutiliza el token de la cadena auth para el
+    ///     sub-manifiesto de plataforma: si el sub-manifiesto exigiera el token
+    ///     y se pidiera sin él, el mock devolvería 401 y el test fallaría.
+    #[tokio::test]
+    async fn test_manifest_digests_reuses_chain_token_for_platform_manifest() {
+        use axum::{
+            extract::Path,
+            http::{header, HeaderMap, HeaderValue, StatusCode},
+            routing::get,
+            Router,
+        };
+
+        const LIST_DIGEST: &str = "sha256:listdigest";
+        const PLAT_DIGEST: &str = "sha256:platformdigest";
+        const CFG_DIGEST: &str = "sha256:configdigest";
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock registry");
+        let addr = listener.local_addr().expect("mock server addr");
+        let token_realm = format!("http://{}/token", addr);
+
+        let token_route = get(|headers: HeaderMap| async move {
+            let auth = headers
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            if auth.starts_with("Basic ") {
+                (StatusCode::OK, r#"{"token":"plat-token"}"#.to_string())
+            } else {
+                (StatusCode::UNAUTHORIZED, String::new())
+            }
+        });
+
+        let platform = crate::models::current_platform();
+        let manifests_route = get(
+            move |Path((_repo, tag)): Path<(String, String)>, headers: HeaderMap| {
+                let token_realm = token_realm.clone();
+                let platform = platform.clone();
+                async move {
+                    let auth = headers
+                        .get(header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    if auth != "Bearer plat-token" {
+                        let mut h = HeaderMap::new();
+                        h.insert(
+                            "www-authenticate",
+                            HeaderValue::from_str(&format!(
+                                "Bearer realm=\"{}\",service=\"mock\"",
+                                token_realm
+                            ))
+                            .expect("header válido"),
+                        );
+                        return (StatusCode::UNAUTHORIZED, h, String::new());
+                    }
+                    if tag == "latest" {
+                        let mut h = HeaderMap::new();
+                        h.insert(
+                            "docker-content-digest",
+                            HeaderValue::from_static(LIST_DIGEST),
+                        );
+                        h.insert(
+                            header::CONTENT_TYPE,
+                            HeaderValue::from_static(
+                                "application/vnd.docker.distribution.manifest.list.v2+json",
+                            ),
+                        );
+                        let (os, arch) = platform.split_once('/').unwrap_or(("linux", "amd64"));
+                        let body = format!(
+                            r#"{{"mediaType":"application/vnd.docker.distribution.manifest.list.v2+json","manifests":[{{"platform":{{"architecture":"{}","os":"{}"}},"digest":"{}"}}]}}"#,
+                            arch, os, PLAT_DIGEST
+                        );
+                        (StatusCode::OK, h, body)
+                    } else if tag == PLAT_DIGEST {
+                        let mut h = HeaderMap::new();
+                        h.insert(
+                            "docker-content-digest",
+                            HeaderValue::from_static(PLAT_DIGEST),
+                        );
+                        let body = format!(r#"{{"config":{{"digest":"{}"}}}}"#, CFG_DIGEST);
+                        (StatusCode::OK, h, body)
+                    } else {
+                        (StatusCode::NOT_FOUND, HeaderMap::new(), String::new())
+                    }
+                }
+            },
+        );
+
+        let app = Router::new()
+            .route("/token", token_route)
+            .route("/v2/{repo}/manifests/{tag}", manifests_route);
+
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::new();
+        let repo = format!("green-list-{}", std::process::id());
+        let registry = format!("http://{}", addr);
+        let creds = test_creds("user", "token");
+
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            fetch_manifest_digests(&client, &registry, &repo, "latest", None, Some(&creds)),
+        )
+        .await;
+
+        server.abort();
+
+        let (manifest_digest, config_digest) = outcome
+            .expect("fetch_manifest_digests debe completar dentro de 30s")
+            .expect("la cadena auth debe resolver el manifiesto de plataforma");
+        assert_eq!(manifest_digest, LIST_DIGEST);
+        assert_eq!(config_digest, CFG_DIGEST);
     }
 }

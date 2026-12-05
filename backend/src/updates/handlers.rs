@@ -227,10 +227,22 @@ pub(crate) async fn recreate_container<E: RecreateEngine>(
         .map_err(|e| format!("rename failed: {e}"))?;
 
     // 3. Inspect old container to get config
-    let inspect = engine
-        .inspect(&backup_name)
-        .await
-        .map_err(|e| format!("inspect failed: {e}"))?;
+    let inspect = match engine.inspect(&backup_name).await {
+        Ok(inspect) => inspect,
+        Err(e) => {
+            // Rollback on inspect failure (container not created yet, so no remove)
+            let rollback_ok = rollback_to_backup(engine, name, &backup_name, false).await;
+            let err_msg = if rollback_ok {
+                format!("inspect failed, rollback succeeded: {e}")
+            } else {
+                format!(
+                    "inspect failed, rollback failed (backup: {}): {e}",
+                    backup_name
+                )
+            };
+            return Err(err_msg);
+        }
+    };
     // Labels del inspect: base de la detección de configs inline de compose.
     let labels = inspect
         .config
@@ -261,10 +273,19 @@ pub(crate) async fn recreate_container<E: RecreateEngine>(
     }
 
     // 5. Create new container with same name
-    engine
-        .create(name, config)
-        .await
-        .map_err(|e| format!("create failed: {e}"))?;
+    if let Err(e) = engine.create(name, config).await {
+        // Rollback on create failure (container was created, so remove it)
+        let rollback_ok = rollback_to_backup(engine, name, &backup_name, true).await;
+        let err_msg = if rollback_ok {
+            format!("create failed, rollback succeeded: {e}")
+        } else {
+            format!(
+                "create failed, rollback failed (backup: {}): {e}",
+                backup_name
+            )
+        };
+        return Err(err_msg);
+    }
 
     // 5.b Materializar los `configs:` inline de Docker Compose (issue #222):
     // el engine no los expone en el spec del contenedor, así que hay que
@@ -275,12 +296,16 @@ pub(crate) async fn recreate_container<E: RecreateEngine>(
             "recreate_container: materialización de configs inline falló para '{}': {e} — rollback al backup",
             name
         );
-        let _ = engine.remove(name).await;
-        let _ = engine.rename(&backup_name, name).await;
-        let _ = engine.start(name).await;
-        return Err(format!(
-            "materialización de configs inline falló, rollback realizado: {e}"
-        ));
+        let rollback_ok = rollback_to_backup(engine, name, &backup_name, true).await;
+        let err_msg = if rollback_ok {
+            format!("materialización de configs inline falló, rollback succeeded: {e}")
+        } else {
+            format!(
+                "materialización de configs inline falló, rollback failed (backup: {}): {e}",
+                backup_name
+            )
+        };
+        return Err(err_msg);
     }
 
     // 6. Start new container
@@ -292,16 +317,63 @@ pub(crate) async fn recreate_container<E: RecreateEngine>(
             name,
             e
         );
-        let _ = engine.remove(name).await;
-        let _ = engine.rename(&backup_name, name).await;
-        let _ = engine.start(name).await;
-        return Err(format!("start failed, rollback attempted: {}", e));
+        let rollback_ok = rollback_to_backup(engine, name, &backup_name, true).await;
+        let err_msg = if rollback_ok {
+            format!("start failed, rollback succeeded: {e}")
+        } else {
+            format!(
+                "start failed, rollback failed (backup: {}): {e}",
+                backup_name
+            )
+        };
+        return Err(err_msg);
     }
 
     // 7. Remove old backup container
     let _ = engine.remove(&backup_name).await;
 
     Ok(())
+}
+
+/// Helper único de rollback: best-effort `remove(name)` (tolerante, si `should_remove`),
+/// `rename(backup_name, name)`, `start(name)`.
+///
+/// Devuelve:
+/// - `true` si el rollback se completa (rename + start OK).
+/// - `false` si falla `rename` o `start` (el backup queda disponible para recuperación manual).
+async fn rollback_to_backup<E: RecreateEngine>(
+    engine: &E,
+    name: &str,
+    backup_name: &str,
+    should_remove: bool,
+) -> bool {
+    // Best-effort remove of the new container (tolerante si no existe)
+    if should_remove {
+        let _ = engine.remove(name).await;
+    }
+
+    // Rename backup back to original name
+    if let Err(e) = engine.rename(backup_name, name).await {
+        tracing::warn!(
+            "rollback_to_backup: rename '{}' -> '{}' falló: {}",
+            backup_name,
+            name,
+            e
+        );
+        return false;
+    }
+
+    // Start the restored container
+    if let Err(e) = engine.start(name).await {
+        tracing::warn!(
+            "rollback_to_backup: start '{}' falló tras rename: {}",
+            name,
+            e
+        );
+        return false;
+    }
+
+    true
 }
 
 /// Detecta y materializa los `configs:` inline de Docker Compose en el rootfs
@@ -3368,8 +3440,12 @@ mod tests {
     struct FakeEngine {
         calls: StdMutex<Vec<String>>,
         inspect: bollard::models::ContainerInspectResponse,
-        /// Operación que debe fallar (p. ej. `Some("upload")`); `None` = todo OK.
+        /// Operación que debe fallar (p. ej. `Some("upload")`, `"inspect"`, `"create"`, `"start"`); `None` = todo OK.
         fail_on: Option<&'static str>,
+        /// Si `true`, el rename de rollback (backup -> nombre original) falla.
+        fail_on_rollback_rename: bool,
+        /// Contador de renames para identificar el rollback (el 2º rename).
+        rename_count: StdMutex<u32>,
         /// Ficheros "presentes" en el contenedor antiguo, por path absoluto.
         downloads: StdMutex<HashMap<String, crate::updates::engine::ContainerFile>>,
         /// Tarballs subidos `(container, path, bytes)`.
@@ -3382,14 +3458,22 @@ mod tests {
                 calls: StdMutex::new(Vec::new()),
                 inspect,
                 fail_on: None,
+                fail_on_rollback_rename: false,
+                rename_count: StdMutex::new(0),
                 downloads: StdMutex::new(HashMap::new()),
                 uploads: StdMutex::new(Vec::new()),
             }
         }
 
-        /// Fake que falla la operación dada (`"upload"`, `"download"`, …).
+        /// Fake que falla la operación dada (`"upload"`, `"download"`, `"inspect"`, `"create"`, `"start"`, …).
         fn failing_on(mut self, op: &'static str) -> Self {
             self.fail_on = Some(op);
+            self
+        }
+
+        /// Hace que el rename de rollback (backup -> nombre original) falle.
+        fn failing_on_rollback_rename(mut self) -> Self {
+            self.fail_on_rollback_rename = true;
             self
         }
 
@@ -3438,7 +3522,18 @@ mod tests {
 
         fn rename(&self, id: &str, name: &str) -> impl Future<Output = Result<(), String>> + Send {
             self.record(format!("rename {id} -> {name}"));
-            async { Ok(()) }
+            let is_rollback = {
+                let mut count = self.rename_count.lock().expect("mutex");
+                *count += 1;
+                *count == 2 && self.fail_on_rollback_rename
+            };
+            async move {
+                if is_rollback {
+                    Err("rename rollback falló (fake)".to_string())
+                } else {
+                    Ok(())
+                }
+            }
         }
 
         fn inspect(
@@ -3448,7 +3543,14 @@ mod tests {
         {
             self.record(format!("inspect {name}"));
             let resp = self.inspect.clone();
-            async move { Ok(resp) }
+            let failing = self.fail_on == Some("inspect");
+            async move {
+                if failing {
+                    Err("inspect falló (fake)".to_string())
+                } else {
+                    Ok(resp)
+                }
+            }
         }
 
         fn create(
@@ -3457,12 +3559,26 @@ mod tests {
             _config: Config<String>,
         ) -> impl Future<Output = Result<(), String>> + Send {
             self.record(format!("create {name}"));
-            async { Ok(()) }
+            let failing = self.fail_on == Some("create");
+            async move {
+                if failing {
+                    Err("create falló (fake)".to_string())
+                } else {
+                    Ok(())
+                }
+            }
         }
 
         fn start(&self, name: &str) -> impl Future<Output = Result<(), String>> + Send {
             self.record(format!("start {name}"));
-            async { Ok(()) }
+            let failing = self.fail_on == Some("start");
+            async move {
+                if failing {
+                    Err("start falló (fake)".to_string())
+                } else {
+                    Ok(())
+                }
+            }
         }
 
         fn remove(&self, id: &str) -> impl Future<Output = Result<(), String>> + Send {
@@ -4285,6 +4401,218 @@ mod tests {
             inspect.state.as_ref().and_then(|st| st.running),
             Some(true),
             "el original debe seguir corriendo"
+        );
+    }
+
+    // ── recreate-rollback-hardening (issue #230) ────────────────────
+
+    /// 1.1/1.2: Fallo de `inspect` tras stop+rename ⇒ rollback: rename(backup->name), start(name),
+    /// no queda -old-<ts>, Err menciona inspect.
+    #[tokio::test]
+    async fn recreate_container_rollback_on_inspect_failure() {
+        let engine = FakeEngine::new(fake_inspect(HashMap::new())).failing_on("inspect");
+
+        let result = recreate_container(&engine, "web", "cid-old", "alpine:3.23", None, None).await;
+
+        assert!(result.is_err(), "inspect fallido ⇒ Err: {result:?}");
+        let err = result.unwrap_err();
+        assert!(
+            err.contains("inspect"),
+            "error debe mencionar inspect: {err}"
+        );
+
+        let calls = engine.calls.lock().expect("mutex").clone();
+        // stop cid-old
+        assert_eq!(calls[0], "stop cid-old");
+        // rename cid-old -> web-old-<ts>
+        let backup = calls[1]
+            .strip_prefix("rename cid-old -> ")
+            .expect("rename a backup")
+            .to_string();
+        assert!(backup.starts_with("web-old-"), "backup name: {backup}");
+        // inspect backup (falla)
+        assert_eq!(calls[2], format!("inspect {backup}"));
+        // rollback: rename backup -> web
+        assert_eq!(calls[3], format!("rename {backup} -> web"));
+        // rollback: start web
+        assert_eq!(calls[4], "start web");
+        assert_eq!(calls.len(), 5, "no debe haber más llamadas: {calls:?}");
+        // Verificar que no queda el backup
+        assert!(
+            !calls
+                .iter()
+                .any(|c| c.contains(&backup) && c.starts_with("start")),
+            "el backup no debe arrancarse con su nombre de backup"
+        );
+    }
+
+    /// 1.3: Fallo de `create` tras inspect OK ⇒ remove(name) tolerante, rename(backup->name), start(name), Err menciona create.
+    #[tokio::test]
+    async fn recreate_container_rollback_on_create_failure() {
+        let engine = FakeEngine::new(fake_inspect(HashMap::new())).failing_on("create");
+
+        let result = recreate_container(&engine, "web", "cid-old", "alpine:3.23", None, None).await;
+
+        assert!(result.is_err(), "create fallido ⇒ Err: {result:?}");
+        let err = result.unwrap_err();
+        assert!(err.contains("create"), "error debe mencionar create: {err}");
+
+        let calls = engine.calls.lock().expect("mutex").clone();
+        // stop cid-old
+        assert_eq!(calls[0], "stop cid-old");
+        // rename cid-old -> web-old-<ts>
+        let backup = calls[1]
+            .strip_prefix("rename cid-old -> ")
+            .expect("rename a backup")
+            .to_string();
+        assert!(backup.starts_with("web-old-"));
+        // inspect backup (OK)
+        assert_eq!(calls[2], format!("inspect {backup}"));
+        // create web (falla)
+        assert_eq!(calls[3], "create web");
+        // rollback: remove web (tolerante si no existe)
+        assert_eq!(calls[4], "remove web");
+        // rollback: rename backup -> web
+        assert_eq!(calls[5], format!("rename {backup} -> web"));
+        // rollback: start web
+        assert_eq!(calls[6], "start web");
+        assert_eq!(calls.len(), 7, "{calls:?}");
+        // Verificar que no queda el backup
+        assert!(
+            !calls
+                .iter()
+                .any(|c| c.contains(&backup) && c.starts_with("start")),
+            "el backup no debe arrancarse con su nombre de backup"
+        );
+    }
+
+    /// 1.4: Fallo de `start` ⇒ un solo rollback (sin doble rename/start), comportamiento actual conservado.
+    #[tokio::test]
+    async fn recreate_container_rollback_on_start_failure() {
+        let engine = FakeEngine::new(fake_inspect(HashMap::new())).failing_on("start");
+
+        let result = recreate_container(&engine, "web", "cid-old", "alpine:3.23", None, None).await;
+
+        assert!(result.is_err(), "start fallido ⇒ Err: {result:?}");
+        let err = result.unwrap_err();
+        assert!(err.contains("start"), "error debe mencionar start: {err}");
+
+        let calls = engine.calls.lock().expect("mutex").clone();
+        // stop cid-old
+        assert_eq!(calls[0], "stop cid-old");
+        // rename cid-old -> web-old-<ts>
+        let backup = calls[1]
+            .strip_prefix("rename cid-old -> ")
+            .expect("rename a backup")
+            .to_string();
+        assert!(backup.starts_with("web-old-"));
+        // inspect backup (OK)
+        assert_eq!(calls[2], format!("inspect {backup}"));
+        // create web (OK)
+        assert_eq!(calls[3], "create web");
+        // start web (falla)
+        assert_eq!(calls[4], "start web");
+        // rollback: remove web
+        assert_eq!(calls[5], "remove web");
+        // rollback: rename backup -> web
+        assert_eq!(calls[6], format!("rename {backup} -> web"));
+        // rollback: start web
+        assert_eq!(calls[7], "start web");
+        assert_eq!(calls.len(), 8, "{calls:?}");
+        // Verificar que no hay doble rollback (solo un rename/start de rollback)
+        let rename_rollback_count = calls
+            .iter()
+            .filter(|c| c.starts_with(&format!("rename {backup} -> web")))
+            .count();
+        // El primer "start web" (índice 4) es el que falla, el segundo (índice 7) es el de rollback.
+        // No debe haber un TERCER start web (doble rollback).
+        let start_web_count = calls.iter().filter(|c| *c == "start web").count();
+        assert_eq!(
+            rename_rollback_count, 1,
+            "solo un rename de rollback: {calls:?}"
+        );
+        assert_eq!(
+            start_web_count, 2,
+            "exactamente dos 'start web' (fallo + rollback), no más: {calls:?}"
+        );
+    }
+
+    /// 1.5: Fallo de `create` + fallo del `rename` de rollback ⇒ Err incluye nombre del backup web-old-<ts> y no hay panic.
+    #[tokio::test]
+    async fn recreate_container_rollback_on_create_then_rename_fails() {
+        let engine = FakeEngine::new(fake_inspect(HashMap::new()))
+            .failing_on("create")
+            .failing_on_rollback_rename();
+
+        let result = recreate_container(&engine, "web", "cid-old", "alpine:3.23", None, None).await;
+
+        assert!(
+            result.is_err(),
+            "create + rename rollback fallido ⇒ Err: {result:?}"
+        );
+        let err = result.unwrap_err();
+        assert!(err.contains("create"), "error debe mencionar create: {err}");
+        // El error debe incluir el nombre del backup para recuperación manual
+        let calls = engine.calls.lock().expect("mutex").clone();
+        let backup = calls[1]
+            .strip_prefix("rename cid-old -> ")
+            .expect("rename a backup")
+            .to_string();
+        assert!(
+            err.contains(&backup),
+            "error debe incluir nombre del backup {backup}: {err}"
+        );
+
+        // Verificar secuencia: stop, rename->backup, inspect, create(falla), remove, rename rollback(falla)
+        assert_eq!(calls[0], "stop cid-old");
+        assert_eq!(calls[2], format!("inspect {backup}"));
+        assert_eq!(calls[3], "create web");
+        assert_eq!(calls[4], "remove web");
+        assert_eq!(calls[5], format!("rename {backup} -> web")); // este falla
+                                                                 // No debe haber start porque el rename de rollback falló
+        assert!(
+            !calls.iter().any(|c| *c == "start web"),
+            "no debe arrancarse si el rename de rollback falla: {calls:?}"
+        );
+    }
+
+    /// 1.5 variante: Fallo de `start` + fallo del `rename` de rollback ⇒ Err incluye nombre del backup y no hay panic.
+    #[tokio::test]
+    async fn recreate_container_rollback_fails_gracefully() {
+        let engine = FakeEngine::new(fake_inspect(HashMap::new()))
+            .failing_on("start")
+            .failing_on_rollback_rename();
+
+        let result = recreate_container(&engine, "web", "cid-old", "alpine:3.23", None, None).await;
+
+        assert!(
+            result.is_err(),
+            "start + rename rollback fallido ⇒ Err: {result:?}"
+        );
+        let err = result.unwrap_err();
+        assert!(err.contains("start"), "error debe mencionar start: {err}");
+
+        let calls = engine.calls.lock().expect("mutex").clone();
+        let backup = calls[1]
+            .strip_prefix("rename cid-old -> ")
+            .expect("rename a backup")
+            .to_string();
+        assert!(
+            err.contains(&backup),
+            "error debe incluir nombre del backup {backup}: {err}"
+        );
+
+        // Verificar secuencia: stop, rename->backup, inspect, create, start(falla), remove, rename rollback(falla)
+        assert_eq!(calls[0], "stop cid-old");
+        assert_eq!(calls[2], format!("inspect {backup}"));
+        assert_eq!(calls[3], "create web");
+        assert_eq!(calls[4], "start web");
+        assert_eq!(calls[5], "remove web");
+        assert_eq!(calls[6], format!("rename {backup} -> web")); // este falla
+                                                                 // No debe haber start porque el rename de rollback falló
+        assert!(
+            !calls.iter().any(|c| *c == "start web" && c != &calls[4]),
+            "no debe haber segundo start si el rename de rollback falla: {calls:?}"
         );
     }
 }

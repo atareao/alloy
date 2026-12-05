@@ -12,7 +12,7 @@
   [![Docker](https://img.shields.io/badge/Docker_API-Bollard-2496ED?style=flat-square&logo=docker&logoColor=white)](https://docs.docker.com/engine/api/)
   [![Podman](https://img.shields.io/badge/Podman-Quadlet-892CA0?style=flat-square&logo=podman&logoColor=white)](https://podman.io)
   [![License](https://img.shields.io/badge/License-MIT-blue?style=flat-square)](LICENSE)
-  [![Tests](https://img.shields.io/badge/Tests-627_passing-22c55e?style=flat-square)](#testing)
+  [![Tests](https://img.shields.io/badge/Tests-705_passing-22c55e?style=flat-square)](#testing)
 
   ⭐ If you find this useful, consider starring the repo!
 
@@ -42,6 +42,8 @@
 <summary><strong>📦 Stack & System Management</strong></summary>
 
 - **Docker Compose stacks** — Auto-discover and manage compose projects (pull + recreate)
+- **Compose inline `configs:` preservation** — Reads stack compose files to re-materialize inline configs on recreate (fail-closed with rollback)
+- **Stack resolution diagnostics** — Startup WARN with actionable cause (no compose file, missing config, obsolete label, cached manifest used)
 - **System pruning** — Prune containers, images, networks, and volumes
 - **Batch operations** — Start/stop/restart all containers in a stack
 
@@ -56,6 +58,7 @@
 - **Auto-update worker** — Optional background daemon that checks the registry periodically
 - **Scheduled update checks** — Cron-based registry checks with notification support
 - **Update history** — Full audit trail with timestamps and digests
+- **Robust update rollback** — `recreate_container` restores original container on any failure (inspect, create, materialize, start) with diagnostic error messages
 
 </details>
 
