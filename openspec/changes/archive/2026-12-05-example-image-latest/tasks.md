@@ -13,4 +13,4 @@
 
 ## Cierre
 
-- [ ] PR a `develop` (`📝 docs(deploy): ...`, `Closes #250`); archivar change y plan.
+- [x] PR a `develop` (`📝 docs(deploy): ...`, `Closes #250`); archivar change y plan.
