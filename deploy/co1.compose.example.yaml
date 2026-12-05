@@ -1,15 +1,14 @@
 # Ejemplo versionado del stack de Alloy en co1 (Dockge).
 # Copia a un directorio de stacks de tu host (p. ej. /srv/stacks/alloy/compose.yaml) y ajusta el .env.
 #
-# CLAVE: la imagen se pincha a una VERSIÓN EXPLÍCITA (:X.Y.Z). NUNCA uses :latest
-# como referencia desplegada: haría el deploy no reproducible.
+# CLAVE: este ejemplo usa :latest para no envejecer; en PRODUCCIÓN pincha siempre
+# una VERSIÓN EXPLÍCITA (:X.Y.Z): un deploy con :latest no es reproducible.
 #
 # El tag de versión lo publica .github/workflows/release.yml (publica :${VERSION} y :latest).
-# Versión actual desplegada: 0.28.0
 
 services:
   alloy:
-    image: ghcr.io/atareao/alloy:0.28.0
+    image: ghcr.io/atareao/alloy:latest
     container_name: alloy
     restart: unless-stopped
     env_file:
