@@ -36,7 +36,7 @@ instalaciones y el ejemplo sea portable.
 
 ## Criterios de aceptación
 
-- [ ] `rg -n "home/lorenzo" backend/src deploy/*.example.yaml` sin resultados.
-- [ ] `cargo test` 736+ passed, 0 failed.
-- [ ] `just check` exit 0.
-- [ ] Ejemplo copiable a otra máquina sin editar rutas de home.
+- [x] `rg -n "home/lorenzo" backend/src deploy/*.example.yaml` sin resultados.
+- [x] `cargo test` 736+ passed, 0 failed.
+- [x] `just check` exit 0.
+- [x] Ejemplo copiable a otra máquina sin editar rutas de home.
