@@ -1,19 +1,23 @@
 # Changelog
+## [0.34.2] - 2026-12-05
 
+### Bug Fixes
+
+- *(digest)* Resuelve el digest remoto en registries autenticados (#236) (#237)
+
+### Documentation
+
+- *(changelog)* Añade entrada v0.34.1 con fix #230
+- *(openspec)* Archiva registry-auth-digest (#236)
 ## [0.34.1] - 2026-12-05
 
 ### Bug Fixes
 
-- *(updates)* `recreate_container` rollback robusto: restaura contenedor original ante fallo en inspect/create/materialize/start tras stop+rename (#230)
-
-### Testing
-
-- 78 nuevos tests (705 total): 5 casos de rollback (inspect fail, create fail, start fail, materialize fail, rollback rename fail)
+- *(updates)* Rollback en recreate_container ante fallo de inspect/create tras stop+rename
 
 ### Documentation
 
-- README: badge tests 627→705, features configs inline compose, diagnóstico resolución stacks, rollback robusto updates
-
+- *(readme)* Actualiza features y badge de tests
 ## [0.34.0] - 2026-12-04
 
 ### Documentation
@@ -26,6 +30,10 @@
 
 - *(updates)* Resolución por labels y contenido desde contenedor para configs inline de compose
 - *(updates)* Diagnóstico de resolución de stacks (causa + WARN al arranque)
+
+### Miscellaneous Tasks
+
+- Release v0.34.0
 ## [0.33.2] - 2026-12-03
 
 ### Bug Fixes
