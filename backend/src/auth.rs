@@ -8,17 +8,17 @@ use axum::{
 };
 use chrono::Utc;
 use cookie::{Cookie, SameSite};
-use jsonwebtoken::{encode, EncodingKey, Header};
+use jsonwebtoken::{encode, DecodingKey, EncodingKey, Header};
 use serde_json::json;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 use uuid::Uuid;
 
 use crate::config::Config;
 use crate::models::{SessionClaims, SseTicketClaims, SseTicketResponse};
-use crate::state::{AppState, JwtValidator, OidcMetadata, OidcStates};
+use crate::state::{AppState, JwtValidator, OidcMetadata, OidcStates, SessionKeys};
 
 /// Lifetime of an SSE ticket in seconds.
 const SSE_TICKET_TTL_SECS: u64 = 60;
@@ -73,6 +73,7 @@ fn build_session_cookie(token: String, max_age_secs: i64, secure: bool) -> Cooki
 
 async fn auth_callback(
     State(config): State<Config>,
+    State(keys): State<Arc<SessionKeys>>,
     State(oidc_metadata): State<Option<OidcMetadata>>,
     State(oidc_states): State<OidcStates>,
     State(jwt_validator): State<JwtValidator>,
@@ -182,9 +183,7 @@ async fn auth_callback(
     // Create session token (signed JWT cookie)
     let now = Utc::now().timestamp() as usize;
     let max_duration_secs = (config.session_max_duration_hours() * 3600) as usize;
-    let key = EncodingKey::from_secret(config.oidc_client_secret().as_ref()).map_err(|_| {
-        (StatusCode::INTERNAL_SERVER_ERROR, "Session creation failed").into_response()
-    })?;
+    let key = session_encoding_key(&keys)?;
     let session_token = encode(
         &Header::default(),
         &SessionClaims {
@@ -196,7 +195,7 @@ async fn auth_callback(
             exp: now + max_duration_secs,
             purpose: None,
         },
-        &key,
+        key,
     )
     .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Session creation failed").into_response())?;
 
@@ -215,19 +214,21 @@ async fn auth_callback(
         .unwrap())
 }
 
-async fn auth_me(headers: HeaderMap, State(config): State<Config>) -> Response {
-    let secret = config.oidc_client_secret();
+async fn auth_me(
+    headers: HeaderMap,
+    State(config): State<Config>,
+    State(keys): State<Arc<SessionKeys>>,
+) -> Response {
     let idle_timeout_secs = config.session_idle_timeout_minutes() * 60;
     let max_duration_secs = config.session_max_duration_hours() * 3600;
     let extract = |token: &str| -> Result<serde_json::Value, Box<Response>> {
-        let key = jsonwebtoken::DecodingKey::from_secret(secret.as_ref())
-            .map_err(|_| Box::new(unauthorized_json(false, "Invalid session token")))?;
-        let data = jsonwebtoken::decode::<SessionClaims>(
-            token,
-            &key,
-            &jsonwebtoken::Validation::default(),
-        )
-        .map_err(|_| Box::new(unauthorized_json(false, "Invalid session token")))?;
+        let key = keys
+            .decoding
+            .as_ref()
+            .ok_or_else(|| Box::new(unauthorized_json(false, "Invalid session token")))?;
+        let data =
+            jsonwebtoken::decode::<SessionClaims>(token, key, &jsonwebtoken::Validation::default())
+                .map_err(|_| Box::new(unauthorized_json(false, "Invalid session token")))?;
 
         let claims = data.claims;
         let now = Utc::now().timestamp() as usize;
@@ -350,8 +351,41 @@ fn query_token(query: Option<&str>) -> Option<&str> {
     })
 }
 
-/// Issue an ephemeral SSE ticket for `sub`, signed with the session secret.
-fn issue_sse_ticket(sub: &str, secret: &str) -> Result<String, jsonwebtoken::errors::Error> {
+/// Construye la clave de firma HMAC a partir del secreto de sesión.
+///
+/// Devuelve `None` si el secreto está vacío o solo espacios. Es el **único**
+/// punto de producción que invoca `EncodingKey::from_secret`.
+pub(crate) fn hmac_encoding_key(secret: &str) -> Option<EncodingKey> {
+    if secret.trim().is_empty() {
+        return None;
+    }
+    EncodingKey::from_secret(secret.as_ref()).ok()
+}
+
+/// Construye la clave de validación HMAC a partir del secreto de sesión.
+///
+/// Devuelve `None` si el secreto está vacío o solo espacios. Es el **único**
+/// punto de producción que invoca `DecodingKey::from_secret`.
+pub(crate) fn hmac_decoding_key(secret: &str) -> Option<DecodingKey> {
+    if secret.trim().is_empty() {
+        return None;
+    }
+    DecodingKey::from_secret(secret.as_ref()).ok()
+}
+
+/// Extrae la clave de firma para emitir una sesión o un ticket.
+///
+/// Punto único donde se materializa el fallo en cerrado de la emisión: con
+/// `SessionKeys` sin clave de codificación (secreto ausente, vacío o en blanco)
+/// devuelve un `500` con cuerpo `"Session creation failed"`.
+fn session_encoding_key(keys: &SessionKeys) -> Result<&EncodingKey, Response> {
+    keys.encoding.as_ref().ok_or_else(|| {
+        (StatusCode::INTERNAL_SERVER_ERROR, "Session creation failed").into_response()
+    })
+}
+
+/// Issue an ephemeral SSE ticket for `sub`, signed with the session key.
+fn issue_sse_ticket(sub: &str, key: &EncodingKey) -> Result<String, jsonwebtoken::errors::Error> {
     let now = Utc::now().timestamp() as usize;
     let claims = SseTicketClaims {
         sub: sub.to_string(),
@@ -359,12 +393,11 @@ fn issue_sse_ticket(sub: &str, secret: &str) -> Result<String, jsonwebtoken::err
         iat: now,
         exp: now + SSE_TICKET_TTL_SECS as usize,
     };
-    let key = EncodingKey::from_secret(secret.as_ref())?;
-    encode(&Header::default(), &claims, &key)
+    encode(&Header::default(), &claims, key)
 }
 
 /// Validate an SSE ticket: signature, expiry and `purpose = "sse"`.
-fn validate_sse_ticket(token: &str, secret: &str) -> Result<SseTicketClaims, Response> {
+fn validate_sse_ticket(token: &str, key: &DecodingKey) -> Result<SseTicketClaims, Response> {
     // Tickets are short-lived: enforce `exp` strictly (no clock-skew leeway)
     // and require the registered claims we rely on, instead of inheriting
     // whatever `jsonwebtoken` defaults to.
@@ -372,9 +405,7 @@ fn validate_sse_ticket(token: &str, secret: &str) -> Result<SseTicketClaims, Res
     validation.leeway = 0;
     validation.validate_exp = true;
     validation.set_required_spec_claims(&["exp", "sub"]);
-    let key = jsonwebtoken::DecodingKey::from_secret(secret.as_ref())
-        .map_err(|_| unauthorized_json(false, "Invalid SSE ticket"))?;
-    let data = jsonwebtoken::decode::<SseTicketClaims>(token, &key, &validation)
+    let data = jsonwebtoken::decode::<SseTicketClaims>(token, key, &validation)
         .map_err(|_| unauthorized_json(false, "Invalid SSE ticket"))?;
 
     if data.claims.purpose != SSE_TICKET_PURPOSE {
@@ -401,12 +432,14 @@ pub async fn auth_middleware(
         return Ok(next.run(req).await);
     }
 
-    // Extract session secret and config from request extensions
-    let secret = req
+    // Extract the cached session keys and config from request extensions
+    let session_keys = req
         .extensions()
-        .get::<String>()
+        .get::<Arc<SessionKeys>>()
         .cloned()
-        .unwrap_or_default();
+        .ok_or_else(|| {
+            (StatusCode::INTERNAL_SERVER_ERROR, "Session keys not found").into_response()
+        })?;
     let config =
         req.extensions().get::<Config>().cloned().ok_or_else(|| {
             (StatusCode::INTERNAL_SERVER_ERROR, "Config not found").into_response()
@@ -417,14 +450,13 @@ pub async fn auth_middleware(
 
     // Helper: validate token AND check session expiry
     let validate = |token: &str| -> Result<SessionClaims, Box<Response>> {
-        let key = jsonwebtoken::DecodingKey::from_secret(secret.as_ref())
-            .map_err(|_| Box::new(unauthorized_json(false, "Invalid session token")))?;
-        let data = jsonwebtoken::decode::<SessionClaims>(
-            token,
-            &key,
-            &jsonwebtoken::Validation::default(),
-        )
-        .map_err(|_| Box::new(unauthorized_json(false, "Invalid session token")))?;
+        let key = session_keys
+            .decoding
+            .as_ref()
+            .ok_or_else(|| Box::new(unauthorized_json(false, "Invalid session token")))?;
+        let data =
+            jsonwebtoken::decode::<SessionClaims>(token, key, &jsonwebtoken::Validation::default())
+                .map_err(|_| Box::new(unauthorized_json(false, "Invalid session token")))?;
 
         let claims = data.claims;
 
@@ -522,16 +554,23 @@ pub async fn auth_middleware(
         match session_token.as_deref().map(&validate) {
             Some(Ok(claims)) => Some(claims),
             Some(Err(session_err)) => match query_token(req.uri().query()) {
-                Some(ticket) => match validate_sse_ticket(ticket, &secret) {
-                    Ok(_) => None,
-                    Err(_) => return Err(*session_err),
+                Some(ticket) => match session_keys.decoding.as_ref() {
+                    Some(key) => match validate_sse_ticket(ticket, key) {
+                        Ok(_) => None,
+                        Err(_) => return Err(*session_err),
+                    },
+                    None => return Err(*session_err),
                 },
                 None => return Err(*session_err),
             },
             None => {
                 let ticket = query_token(req.uri().query())
                     .ok_or_else(|| unauthorized_json(false, "Not authenticated"))?;
-                validate_sse_ticket(ticket, &secret)?;
+                let key = session_keys
+                    .decoding
+                    .as_ref()
+                    .ok_or_else(|| unauthorized_json(false, "Invalid SSE ticket"))?;
+                validate_sse_ticket(ticket, key)?;
                 None
             }
         }
@@ -589,7 +628,7 @@ pub async fn auth_middleware(
     if now.saturating_sub(claims.last_active) > sliding_threshold {
         let remaining_secs = (max_duration_secs as i64).saturating_sub((now - claims.iat) as i64);
         // Defensivo: el middleware valida antes y con secreto vacío responde 401.
-        let key = EncodingKey::from_secret(secret.as_ref()).map_err(|_| {
+        let key = session_keys.encoding.as_ref().ok_or_else(|| {
             (StatusCode::INTERNAL_SERVER_ERROR, "Session refresh failed").into_response()
         })?;
         let new_token = encode(
@@ -598,7 +637,7 @@ pub async fn auth_middleware(
                 last_active: now,
                 ..claims
             },
-            &key,
+            key,
         )
         .map_err(|_| {
             (StatusCode::INTERNAL_SERVER_ERROR, "Session refresh failed").into_response()
@@ -737,9 +776,17 @@ fn url_encode(s: &str) -> String {
 /// the signing secret into the request extensions.
 async fn sse_token_h(
     Extension(claims): Extension<SessionClaims>,
-    Extension(secret): Extension<String>,
+    Extension(keys): Extension<Arc<SessionKeys>>,
 ) -> Response {
-    match issue_sse_ticket(&claims.sub, &secret) {
+    let Some(encoding) = keys.encoding.as_ref() else {
+        // Defensivo: el middleware valida antes y con secreto vacío responde 401.
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "Failed to issue SSE ticket"})),
+        )
+            .into_response();
+    };
+    match issue_sse_ticket(&claims.sub, encoding) {
         Ok(token) => (
             StatusCode::OK,
             [(header::CACHE_CONTROL, "no-store")],
@@ -1597,7 +1644,10 @@ mod tests {
         };
 
         let (token, secret) = make_session_token_for_sliding(secret, idle_timeout_minutes);
-        let secret_clone = secret.clone();
+        let session_keys = Arc::new(SessionKeys {
+            encoding: hmac_encoding_key(&secret),
+            decoding: hmac_decoding_key(&secret),
+        });
         let config_clone = config.clone();
 
         let app = Router::new()
@@ -1606,7 +1656,7 @@ mod tests {
                 move |headers: HeaderMap,
                       mut req: axum::extract::Request,
                       next: middleware::Next| {
-                    let s = secret_clone.clone();
+                    let s = session_keys.clone();
                     let c = config_clone.clone();
                     async move {
                         req.extensions_mut().insert(s);
@@ -1659,7 +1709,10 @@ mod tests {
         };
 
         let (token, secret) = make_session_token_for_sliding(secret, idle_timeout_minutes);
-        let secret_clone = secret.clone();
+        let session_keys = Arc::new(SessionKeys {
+            encoding: hmac_encoding_key(&secret),
+            decoding: hmac_decoding_key(&secret),
+        });
         let config_clone = config.clone();
 
         let app = Router::new()
@@ -1668,7 +1721,7 @@ mod tests {
                 move |headers: HeaderMap,
                       mut req: axum::extract::Request,
                       next: middleware::Next| {
-                    let s = secret_clone.clone();
+                    let s = session_keys.clone();
                     let c = config_clone.clone();
                     async move {
                         req.extensions_mut().insert(s);
@@ -1722,7 +1775,10 @@ mod tests {
         };
 
         let (token, secret) = make_session_token_for_sliding(secret, idle_timeout_minutes);
-        let secret_clone = secret.clone();
+        let session_keys = Arc::new(SessionKeys {
+            encoding: hmac_encoding_key(&secret),
+            decoding: hmac_decoding_key(&secret),
+        });
         let config_clone = config.clone();
 
         let app = Router::new()
@@ -1731,7 +1787,7 @@ mod tests {
                 move |headers: HeaderMap,
                       mut req: axum::extract::Request,
                       next: middleware::Next| {
-                    let s = secret_clone.clone();
+                    let s = session_keys.clone();
                     let c = config_clone.clone();
                     async move {
                         req.extensions_mut().insert(s);
@@ -1998,7 +2054,10 @@ mod tests {
     }
 
     fn sse_ticket_test_app(secret: &str, config: Config) -> Router {
-        let secret_clone = secret.to_string();
+        let session_keys = Arc::new(SessionKeys {
+            encoding: hmac_encoding_key(secret),
+            decoding: hmac_decoding_key(secret),
+        });
         let config_clone = config.clone();
         Router::new()
             .route("/api/auth/sse-token", get(sse_token_h))
@@ -2008,7 +2067,7 @@ mod tests {
                 move |headers: HeaderMap,
                       mut req: axum::extract::Request,
                       next: middleware::Next| {
-                    let s = secret_clone.clone();
+                    let s = session_keys.clone();
                     let c = config_clone.clone();
                     async move {
                         req.extensions_mut().insert(s);
@@ -2075,7 +2134,33 @@ mod tests {
 
     #[test]
     fn test_issue_sse_ticket_empty_secret_fails() {
-        assert!(issue_sse_ticket("user", "").is_err());
+        // Contrato #255: con secreto vacío no se puede construir la clave de
+        // firma, de modo que la emisión de tickets falla en cerrado (el handler
+        // responde 500). Aquí verificamos que no existe clave de firma.
+        let keys = SessionKeys {
+            encoding: hmac_encoding_key(""),
+            decoding: hmac_decoding_key(""),
+        };
+        assert!(keys.encoding.is_none());
+    }
+
+    #[tokio::test]
+    async fn emission_without_key_returns_500() {
+        // Secreto vacío ⇒ sin clave de firma: la emisión de sesión falla en
+        // cerrado (500 "Session creation failed").
+        let keys = SessionKeys {
+            encoding: hmac_encoding_key(""),
+            decoding: hmac_decoding_key(""),
+        };
+        let error = session_encoding_key(&keys)
+            .err()
+            .expect("sin clave de firma la emisión debe fallar");
+        assert_eq!(error.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = body_string(error).await;
+        assert!(
+            body.contains("Session creation failed"),
+            "el cuerpo del 500 debe indicar el fallo de creación de sesión: {body}"
+        );
     }
 
     #[tokio::test]
@@ -2468,5 +2553,25 @@ mod tests {
     #[test]
     fn query_token_returns_none_without_query() {
         assert_eq!(query_token(None).map(|s| s.to_string()), None);
+    }
+
+    // ── Helpers de clave HMAC (change hmac-key-cache) ─────────
+
+    #[test]
+    fn hmac_keys_none_for_empty_secret() {
+        assert!(hmac_encoding_key("").is_none());
+        assert!(hmac_decoding_key("").is_none());
+    }
+
+    #[test]
+    fn hmac_keys_none_for_whitespace_secret() {
+        assert!(hmac_encoding_key("   ").is_none());
+        assert!(hmac_decoding_key("   ").is_none());
+    }
+
+    #[test]
+    fn hmac_keys_some_for_valid_secret() {
+        assert!(hmac_encoding_key("secreto-valido").is_some());
+        assert!(hmac_decoding_key("secreto-valido").is_some());
     }
 }
