@@ -2560,12 +2560,12 @@ mod tests {
         upsert_compose_manifest(
             &conn,
             "matrix",
-            "/home/lorenzo/docker/dockge/stacks/matrix",
+            "/srv/stacks/matrix",
             r#"[{"target":"/app/config.json","mode":644,"uid":0,"gid":0}]"#,
         )
         .expect("upsert");
         let row = get_compose_manifest(&conn, "matrix").expect("manifest cacheado");
-        assert_eq!(row.dir, "/home/lorenzo/docker/dockge/stacks/matrix");
+        assert_eq!(row.dir, "/srv/stacks/matrix");
         assert!(row.targets_json.contains("/app/config.json"));
 
         delete_compose_manifest(&conn, "matrix").expect("delete");
