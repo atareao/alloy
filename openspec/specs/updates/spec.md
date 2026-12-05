@@ -182,3 +182,58 @@ La poda SHALL ejecutarse en lotes o con un `DELETE` acotado por índice, de form
 - **WHEN** se ejecuta la poda (automática o manual)
 - **THEN** `deleted == 0`
 - **AND** no se produce ningún error
+
+### Requirement: La recreación SHALL restaurar el backup ante cualquier fallo posterior al rename
+
+`recreate_container` MUST aplicar el mismo rollback ante **cualquier** error posterior al
+renombrado del contenedor original a `<name>-old-<ts>`: fallo de `inspect`, de `create`, de la
+materialización de configs inline o de `start`. El rollback MUST eliminar el contenedor nuevo si
+llegó a existir, MUST renombrar el backup a su nombre original y MUST arrancar el contenedor
+original. La función MUST devolver `Err` nombrando el paso que falló y el resultado del rollback.
+Si el rollback no se completa, el `Err` MUST incluir el nombre del backup
+`<name>-old-<ts>` para recuperación manual; MUST NOT hacer `panic` ni ocultar el fallo. En caso
+de éxito MUST NOT quedar el contenedor backup.
+
+#### Scenario: Fallo al inspeccionar el contenedor original
+
+- **GIVEN** un contenedor `web` corriendo que se va a recrear
+- **WHEN** `stop` y `rename` a `web-old-<ts>` funcionan y `inspect` falla
+- **THEN** se renombra `web-old-<ts>` de vuelta a `web` y se arranca `web`
+- **AND** `recreate_container` devuelve `Err` mencionando el fallo de `inspect` y que el rollback se aplicó
+- **AND** no queda ningún contenedor con nombre `web-old-<ts>`
+
+#### Scenario: Fallo al crear el contenedor nuevo
+
+- **GIVEN** un contenedor `web` detenido y renombrado a `web-old-<ts>` cuyo `inspect` funcionó
+- **WHEN** `create` falla
+- **THEN** se elimina el contenedor nuevo si llegó a crearse, se renombra el backup a `web` y se arranca
+- **AND** `recreate_container` devuelve `Err` mencionando el fallo de `create`
+- **AND** el contenedor `web` vuelve a estar corriendo con su imagen anterior
+
+#### Scenario: Fallo al arrancar el contenedor nuevo
+
+- **GIVEN** un contenedor nuevo ya creado y materializado
+- **WHEN** `start` falla
+- **THEN** se aplica exactamente el mismo rollback que en los escenarios anteriores
+- **AND** el error menciona el fallo de `start` y que el rollback se aplicó
+
+#### Scenario: Fallo de la materialización de configs inline
+
+- **GIVEN** un contenedor de compose con configs inline y un error al subir el tar
+- **WHEN** se materializa
+- **THEN** se aplica el mismo rollback
+- **AND** el comportamiento de fail-closed de `updates/compose-inline-configs` queda intacto
+
+#### Scenario: El rollback no se completa
+
+- **GIVEN** un fallo de `create` tras el renombrado del original
+- **WHEN** el `rename` de vuelta del backup también falla
+- **THEN** `recreate_container` devuelve `Err` nombrando el backup `web-old-<ts>` y el fallo del rollback
+- **AND** no se hace `panic` ni se devuelve `Ok`
+
+#### Scenario: Éxito sin residuos
+
+- **GIVEN** un contenedor recreado correctamente
+- **WHEN** la recreación termina
+- **THEN** el contenedor original arrancado es el nuevo
+- **AND** el contenedor backup ya no existe
