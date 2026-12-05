@@ -1,5 +1,14 @@
 # Changelog
+## [0.34.8] - 2026-12-05
+
+### Other
+
+- *(backend)* Bump jsonwebtoken 10 → 12 (#255)
 ## [0.34.7] - 2026-12-05
+
+### Miscellaneous Tasks
+
+- Release v0.34.7
 
 ### Other
 
