@@ -1,4 +1,9 @@
 # Changelog
+## [0.34.3] - 2026-12-05
+
+### Bug Fixes
+
+- *(digest)* Parsea realm y service del challenge (RFC 7235) (#240) (#241)
 ## [0.34.2] - 2026-12-05
 
 ### Bug Fixes
@@ -9,6 +14,10 @@
 
 - *(changelog)* Añade entrada v0.34.1 con fix #230
 - *(openspec)* Archiva registry-auth-digest (#236)
+
+### Miscellaneous Tasks
+
+- Release v0.34.2
 ## [0.34.1] - 2026-12-05
 
 ### Bug Fixes
