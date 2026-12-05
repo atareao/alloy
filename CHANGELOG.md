@@ -1,4 +1,9 @@
 # Changelog
+## [0.34.5] - 2026-12-05
+
+### Documentation
+
+- *(openspec)* Archiva generic-host-paths (#246)
 ## [0.34.4] - 2026-12-05
 
 ### Bug Fixes
@@ -9,6 +14,10 @@
 
 - *(openspec)* Archiva registry-auth-challenge-parse (#240)
 - *(openspec)* Archiva startup-warn-generic-mounts (#239)
+
+### Miscellaneous Tasks
+
+- Release v0.34.4
 ## [0.34.3] - 2026-12-05
 
 ### Bug Fixes
