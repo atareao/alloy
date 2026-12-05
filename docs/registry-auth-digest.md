@@ -63,6 +63,51 @@ Qué ocurre por rama (`registry_host`):
   config digest: se reutiliza el manifest digest como config digest y
   `classify_digest_outcome` lo registra como `WARN` una sola vez.
 
+## Challenge HTTP (RFC 7235)
+
+`parse_challenge` interpreta el header `Www-Authenticate` como lista de
+`clave=valor`:
+
+- Divide el header por comas **solo fuera de comillas**: un `,` dentro de un
+  valor entrecomillado no parte el par. Una comilla sin cerrar no absorbe los
+  pares posteriores (el segmento se corta en la siguiente coma) y el estado de
+  comillas se resetea al cerrar cada segmento.
+- Descarta el **esquema** inicial (`Bearer`, `Basic`) cuando el segmento empieza
+  por `<scheme> ` y ese token no contiene `=`.
+- Las **claves no distinguen mayúsculas** (`Realm`, `SERVICE`, … equivalen a
+  `realm`, `service`), y los valores se aceptan **con o sin comillas**
+  (`realm="https://…"` o `Basic realm=Registry`).
+- Un valor vacío (`realm=""`) se trata como **ausente**: no se asigna
+  `Some("")`, así que el fallback a `{base}/token` sigue aplicando.
+
+`token_url_for` construye la URL del endpoint de token a partir de ese
+`Challenge`:
+
+- Usa el `realm` del header o, si falta, `{base}/token`.
+- Usa el `service` del header (p. ej. el de Gitea es `container_registry`) o, si
+  falta, el `<host>` del registry.
+- Añade siempre `scope=repository:{repo}:pull` (el `scope` del header se ignora).
+- `service` y `repo` se **percent-encodean** dejando intactos
+  `A-Za-z0-9-._~:/`; el resto (espacio, `&`, `=`, `+`, `#`, `%`, `?`, comillas,
+  `@`, `,`, `;`, …) se codifica.
+
+Ejemplo real (Gitea):
+
+```text
+Bearer realm="https://gitea.territoriolinux.es/v2/token",service="container_registry",scope="*"
+```
+
+→
+
+```text
+https://gitea.territoriolinux.es/v2/token?service=container_registry&scope=repository:atareao/preemer:pull
+```
+
+> [!note]
+> Esta sección documenta la corrección del `DEGRADED` observado en el E2E de
+> #236 (issue #240): el `service` del challenge ya no se pierde y el token se
+> pide al `realm` con el `scope` correcto.
+
 ## Configuración
 
 Sin variables de entorno **obligatorias**: sin credenciales el flujo sigue

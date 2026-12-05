@@ -1,6 +1,7 @@
 use crate::state::http_client;
 use crate::updates::registry_auth::{self, RegistryCredentials};
 use bollard::Docker;
+use percent_encoding::{utf8_percent_encode, AsciiSet, CONTROLS};
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -620,33 +621,129 @@ async fn resolve_remote_digest(
     Ok(resolution)
 }
 
-/// Parse the realm (token endpoint) from a Www-Authenticate header.
-/// Format: Bearer realm="https://...",service="...",scope="..."
-fn parse_realm(auth_header: &str) -> Option<String> {
-    for part in auth_header.split(',') {
-        let part = part.trim();
-        if let Some(value) = part.strip_prefix("realm=\"") {
-            if let Some(end) = value.rfind('"') {
-                return Some(value[..end].to_string());
+/// Challenge HTTP (RFC 7235) del registry: realm y service.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Challenge {
+    realm: Option<String>,
+    service: Option<String>,
+}
+
+/// Parsea un par `clave=valor` de un segmento del challenge, aplicándolo a
+/// `challenge` si la clave es `realm` o `service`.
+///
+/// Descarta los esquemas sin par (`Bearer`, `Basic`) y admite tanto valores
+/// entrecomillados (`realm="https://..."`) como sin comillas
+/// (`Basic realm=Registry`).
+fn apply_challenge_param(segment: &str, challenge: &mut Challenge) {
+    let segment = segment.trim();
+    // Drop a leading auth-scheme token (`Bearer`, `Basic`) when the segment
+    // starts with `<scheme> `. The `=` of the first pair always comes after it;
+    // a quoted value that happens to contain a space is guarded by the
+    // `head.contains('=')` check (its `=` precedes the space).
+    let segment = match segment.split_once(' ') {
+        Some((head, rest)) if !head.contains('=') => rest.trim_start(),
+        _ => segment,
+    };
+    let Some((key, value)) = segment.split_once('=') else {
+        return;
+    };
+    let key = key.trim();
+    let value = value.trim().trim_matches('"').trim();
+    // Las claves del challenge no distinguen mayúsculas (RFC 7235) y un valor
+    // vacío (`realm=""`) equivale a ausente: no se asigna `Some("")`.
+    if value.is_empty() {
+        return;
+    }
+    if key.eq_ignore_ascii_case("realm") {
+        challenge.realm = Some(value.to_string());
+    } else if key.eq_ignore_ascii_case("service") {
+        challenge.service = Some(value.to_string());
+    }
+}
+
+/// `true` si queda alguna comilla de cierre en `rest`. Se usa para no dejar que
+/// una comilla sin cerrar absorba los pares posteriores del challenge.
+fn has_closing_quote(rest: &str) -> bool {
+    rest.contains('"')
+}
+
+/// Parsea el challenge de `Www-Authenticate`.
+///
+/// Separa por `,` **solo fuera de comillas** (las comas internas de un valor
+/// entrecomillado no parten el par); cada segmento se procesa con
+/// [`apply_challenge_param`].
+fn parse_challenge(header: &str) -> Challenge {
+    let mut challenge = Challenge::default();
+    let mut in_quotes = false;
+    let mut segment_start = 0;
+
+    for (idx, ch) in header.char_indices() {
+        match ch {
+            '"' => in_quotes = !in_quotes,
+            // Una comilla sin cerrar no debe tragar los pares siguientes: si no
+            // queda ninguna comilla de cierre, el par actual se corta aquí.
+            ',' if in_quotes && !has_closing_quote(&header[idx + ch.len_utf8()..]) => {
+                in_quotes = false;
+                apply_challenge_param(&header[segment_start..idx], &mut challenge);
+                segment_start = idx + 1;
             }
+            ',' if !in_quotes => {
+                apply_challenge_param(&header[segment_start..idx], &mut challenge);
+                // Reset explícito al cerrar cada segmento: una comilla abierta
+                // en un par no contamina el siguiente.
+                in_quotes = false;
+                segment_start = idx + 1;
+            }
+            _ => {}
         }
     }
-    None
+    apply_challenge_param(&header[segment_start..], &mut challenge);
+    challenge
 }
 
 /// Construye la URL del endpoint de token.
 ///
 /// Usa el `realm` del challenge cuando existe; si falta, cae a
-/// `{base}/token` (host del registry). Añade `service` y el `scope` de pull.
-fn token_url_for(realm: Option<&str>, base: &str, registry_host: &str, repo: &str) -> String {
-    let realm = match realm {
-        Some(realm) => realm.to_string(),
-        None => format!("{}/token", base),
-    };
-    format!(
-        "{}?service={}&scope=repository:{}:pull",
-        realm, registry_host, repo
-    )
+/// `{base}/token` (host del registry). El `service` sale del challenge o, si
+/// falta, del `registry_host`. Añade el `scope` de pull.
+fn token_url_for(challenge: &Challenge, base: &str, registry_host: &str, repo: &str) -> String {
+    // Deja intactos `A-Za-z0-9-._~:/` y codifica el resto (espacio, `&`, `=`,
+    // `+`, `#`, `%`, `?`, comillas, etc.) en `service` y `repo`.
+    const QUERY_ENCODE_SET: &AsciiSet = &CONTROLS
+        .add(b' ')
+        .add(b'"')
+        .add(b'#')
+        .add(b'<')
+        .add(b'>')
+        .add(b'?')
+        .add(b'`')
+        .add(b'{')
+        .add(b'}')
+        .add(b'%')
+        .add(b'&')
+        .add(b'=')
+        .add(b'+')
+        .add(b'\\')
+        .add(b'\'')
+        .add(b'[')
+        .add(b']')
+        .add(b'@')
+        .add(b'!')
+        .add(b'$')
+        .add(b'(')
+        .add(b')')
+        .add(b'*')
+        .add(b',')
+        .add(b';');
+
+    let realm = challenge
+        .realm
+        .clone()
+        .unwrap_or_else(|| format!("{base}/token"));
+    let service = challenge.service.as_deref().unwrap_or(registry_host);
+    let service = utf8_percent_encode(service, QUERY_ENCODE_SET);
+    let repo = utf8_percent_encode(repo, QUERY_ENCODE_SET);
+    format!("{realm}?service={service}&scope=repository:{repo}:pull")
 }
 
 /// Maximum number of retries for transient token-endpoint failures (Issue #225).
@@ -1060,13 +1157,14 @@ async fn authenticated_manifest(
             auth_header
         );
 
-        let realm = parse_realm(auth_header);
-        let token_url = token_url_for(realm.as_deref(), &base, registry_host, repo);
+        let challenge = parse_challenge(auth_header);
+        let token_url = token_url_for(&challenge, &base, registry_host, repo);
         tracing::info!(
-            "authenticated_manifest [{}:{}]: realm={:?} token_url={}",
+            "authenticated_manifest [{}:{}]: realm={:?} service={:?} token_url={}",
             repo,
             reference,
-            realm,
+            challenge.realm,
+            challenge.service,
             token_url
         );
         let token = fetch_token(client, &token_url, repo, reference, creds).await?;
@@ -2092,7 +2190,7 @@ mod tests {
     #[test]
     fn test_token_url_for_falls_back_to_base_token() {
         let url = token_url_for(
-            None,
+            &Challenge::default(),
             "https://registry.example",
             "registry.example",
             "lib/x",
@@ -2102,8 +2200,12 @@ mod tests {
             "https://registry.example/token?service=registry.example&scope=repository:lib/x:pull"
         );
 
+        let with_realm = Challenge {
+            realm: Some("https://auth.example/token".to_string()),
+            service: None,
+        };
         let url = token_url_for(
-            Some("https://auth.example/token"),
+            &with_realm,
             "https://registry.example",
             "registry.example",
             "lib/x",
@@ -2229,5 +2331,111 @@ mod tests {
             .expect("la cadena auth debe resolver el manifiesto de plataforma");
         assert_eq!(manifest_digest, LIST_DIGEST);
         assert_eq!(config_digest, CFG_DIGEST);
+    }
+
+    // ── registry-auth-challenge-parse (RED): parse_challenge / token_url_for ──
+
+    #[test]
+    fn test_parse_challenge_bearer_prefix() {
+        let ch = parse_challenge(
+            "Bearer realm=\"https://gitea.example/v2/token\",service=\"container_registry\",scope=\"*\"",
+        );
+        assert_eq!(ch.realm.as_deref(), Some("https://gitea.example/v2/token"));
+        assert_eq!(ch.service.as_deref(), Some("container_registry"));
+    }
+
+    #[test]
+    fn test_parse_challenge_without_scheme() {
+        let ch = parse_challenge("realm=\"https://host/token\",service=\"s\"");
+        assert_eq!(ch.realm.as_deref(), Some("https://host/token"));
+        assert_eq!(ch.service.as_deref(), Some("s"));
+    }
+
+    #[test]
+    fn test_parse_challenge_without_service() {
+        let ch = parse_challenge("Bearer realm=\"https://host/token\"");
+        assert_eq!(ch.realm.as_deref(), Some("https://host/token"));
+        assert!(ch.service.is_none(), "sin service en el challenge: {ch:?}");
+    }
+
+    #[test]
+    fn test_parse_challenge_basic() {
+        let ch = parse_challenge("Basic realm=\"Gitea Container Registry\"");
+        assert_eq!(ch.realm.as_deref(), Some("Gitea Container Registry"));
+        assert!(ch.service.is_none());
+    }
+
+    #[test]
+    fn test_token_url_for_uses_challenge_service() {
+        let with_service = Challenge {
+            realm: Some("https://h/v2/token".to_string()),
+            service: Some("container_registry".to_string()),
+        };
+        assert_eq!(
+            token_url_for(&with_service, "https://h", "gitea.example", "owner/repo"),
+            "https://h/v2/token?service=container_registry&scope=repository:owner/repo:pull"
+        );
+
+        let without_service = Challenge {
+            realm: Some("https://h/v2/token".to_string()),
+            service: None,
+        };
+        assert_eq!(
+            token_url_for(&without_service, "https://h", "gitea.example", "owner/repo"),
+            "https://h/v2/token?service=gitea.example&scope=repository:owner/repo:pull"
+        );
+    }
+
+    #[test]
+    fn test_parse_challenge_quoted_values_with_commas() {
+        let ch = parse_challenge("Bearer realm=\"https://h/t\",service=\"a,b\",scope=\"*\"");
+        assert_eq!(ch.realm.as_deref(), Some("https://h/t"));
+        assert_eq!(
+            ch.service.as_deref(),
+            Some("a,b"),
+            "la coma interna de un valor entrecomillado no debe partir el par"
+        );
+    }
+
+    #[test]
+    fn test_parse_challenge_empty_header() {
+        assert_eq!(parse_challenge(""), Challenge::default());
+    }
+
+    #[test]
+    fn test_parse_challenge_uppercase_keys() {
+        let ch = parse_challenge("Bearer REALM=\"https://h/t\",Service=\"svc\"");
+        assert_eq!(ch.realm.as_deref(), Some("https://h/t"));
+        assert_eq!(ch.service.as_deref(), Some("svc"));
+    }
+
+    #[test]
+    fn test_parse_challenge_empty_realm_is_none() {
+        let ch = parse_challenge("Bearer realm=\"\",service=\"svc\"");
+        assert!(ch.realm.is_none(), "realm vacío debe ser None: {ch:?}");
+        assert_eq!(ch.service.as_deref(), Some("svc"));
+    }
+
+    #[test]
+    fn test_parse_challenge_unterminated_quote_keeps_later_pairs() {
+        let ch = parse_challenge("Bearer realm=\"https://h/t,service=container_registry");
+        assert_eq!(ch.realm.as_deref(), Some("https://h/t"));
+        assert_eq!(
+            ch.service.as_deref(),
+            Some("container_registry"),
+            "una comilla sin cerrar no debe absorber los pares siguientes: {ch:?}"
+        );
+    }
+
+    #[test]
+    fn test_token_url_for_percent_encodes_service_and_repo() {
+        let ch = Challenge {
+            realm: Some("https://h/v2/token".to_string()),
+            service: Some("a&b".to_string()),
+        };
+        assert_eq!(
+            token_url_for(&ch, "https://h", "host", "owner/my repo"),
+            "https://h/v2/token?service=a%26b&scope=repository:owner/my%20repo:pull"
+        );
     }
 }
