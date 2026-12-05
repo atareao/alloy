@@ -5,6 +5,7 @@ pub mod engine;
 pub mod handlers;
 pub mod health_guard;
 pub mod history;
+pub mod registry_auth;
 
 use crate::state::AppState;
 use axum::routing::{get, post, Router};
