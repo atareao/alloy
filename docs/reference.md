@@ -39,7 +39,7 @@ El frontend usa `useMediaQuery("(max-width: 768px)")` para detectar mobile. Patr
 | `axum` | 0.8 | HTTP framework (routes, extractors, middleware, SSE) |
 | `bollard` | 0.18 | Docker Engine API client |
 | `tokio` | 1 | Async runtime (full features) |
-| `jsonwebtoken` | 10 | JWT validation (RS256 via JWKS), CryptoProvider explícito |
+| `jsonwebtoken` | 12 | JWT validation (RS256 via JWKS), CryptoProvider explícito; `from_secret` devuelve `Result` y rechaza secretos HMAC vacíos; `rsa` 0.10 |
 | `reqwest` | 0.12 | HTTP client (OIDC discovery, token exchange, Docker Hub API) |
 | `serde` / `serde_json` / `serde_yaml` | — | Serialización |
 | `tower-http` | 0.6 | CORS middleware + auth middleware |
