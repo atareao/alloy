@@ -3,7 +3,8 @@
 **Issue:** [#236](https://github.com/atareao/alloy/issues/236)
 **Change OpenSpec:** `openspec/changes/registry-auth-digest/`
 **Fecha:** 2026-12-05
-**Estado:** mergeado en develop; pendiente release y despliegue.
+**Estado:** cerrado. PR #237/#238, release v0.34.2, desplegado en co1 y E2E OK
+(resolución vía daemon; el config digest quedó en DEGRADED y se corrigió en #240/PLAN-038).
 
 ## Objetivo
 

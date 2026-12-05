@@ -462,7 +462,8 @@ pub fn startup_unresolved_warning(summary: &UnresolvedSummary) -> Option<String>
     Some(format!(
         "stacks compose sin resolver al arrancar: {}/{} sin resolver; prefijos de label no \
          resueltos: {prefixes}. Montajes esperados: cada root de stacks al mismo path que en el \
-         host y el remapeo de Dockge /home/lorenzo/docker/dockge/stacks:/opt/stacks:ro",
+         host; si usas Dockge, el root de stacks de tu instalación accesible en /opt/stacks \
+         dentro de alloy (remapeo del path interno de Dockge)",
         summary.unresolved, summary.compose_containers
     ))
 }
@@ -2229,8 +2230,20 @@ services:
         assert!(logged.contains("5/5 sin resolver"), "{logged}");
         assert!(logged.contains("/opt/stacks"), "{logged}");
         assert!(
-            logged.contains("/home/lorenzo/docker/dockge/stacks:/opt/stacks:ro"),
-            "debe incluir el remapeo de Dockge: {logged}"
+            logged.contains("prefijos de label no resueltos: /opt/stacks"),
+            "debe listar los prefijos de label: {logged}"
+        );
+        assert!(
+            logged.contains("mismo path que en el host"),
+            "debe indicar el mapeo genérico al mismo path que en el host: {logged}"
+        );
+        assert!(
+            logged.contains("si usas Dockge"),
+            "debe indicar el remapeo de Dockge como destino genérico: {logged}"
+        );
+        assert!(
+            !logged.contains("/home/"),
+            "el WARN no debe citar paths absolutos de un home concreto: {logged}"
         );
     }
 
