@@ -1,9 +1,23 @@
 # Changelog
+## [0.34.4] - 2026-12-05
+
+### Bug Fixes
+
+- *(compose)* WARN de arranque sin paths personales (#239)
+
+### Documentation
+
+- *(openspec)* Archiva registry-auth-challenge-parse (#240)
+- *(openspec)* Archiva startup-warn-generic-mounts (#239)
 ## [0.34.3] - 2026-12-05
 
 ### Bug Fixes
 
 - *(digest)* Parsea realm y service del challenge (RFC 7235) (#240) (#241)
+
+### Miscellaneous Tasks
+
+- Release v0.34.3
 ## [0.34.2] - 2026-12-05
 
 ### Bug Fixes
