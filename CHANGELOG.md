@@ -1,9 +1,19 @@
 # Changelog
+## [0.34.6] - 2026-12-05
+
+### Documentation
+
+- *(deploy)* Ejemplo con :latest en vez de 0.28.0 (#250)
+- *(openspec)* Archiva example-image-latest (#250)
 ## [0.34.5] - 2026-12-05
 
 ### Documentation
 
 - *(openspec)* Archiva generic-host-paths (#246)
+
+### Miscellaneous Tasks
+
+- Release v0.34.5
 ## [0.34.4] - 2026-12-05
 
 ### Bug Fixes
