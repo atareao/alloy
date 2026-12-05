@@ -25,7 +25,7 @@
 ## 5. Auditoría, integración y cierre
 
 - [x] 5.1 `@rust-reviewer` sobre el diff; corregir los hallazgos bloqueantes y re-ejecutar `cargo test` y `just check` (verificación: informe del reviewer sin bloqueantes y suite en verde).
-- [ ] 5.2 PR a `develop` con `⬆️ deps(backend): bump jsonwebtoken 10 → 12 (#255)` y `Closes #255` (verificación: CI del PR en verde y merge completado).
-- [ ] 5.3 Tras la release y el redeploy en co1, smoke OIDC real: login → callback → cookie `session` → `GET /api/auth/me` 200 → `GET /api/auth/sse-token` 200 → `/api/stream?token=` conecta → logout (verificación: sesión válida en navegador contra el despliegue).
-- [ ] 5.4 Confirmar el cierre de Dependabot #79 con `gh api repos/atareao/alloy/dependabot/alerts --jq '.[] | select(.number==79) | .state'` (verificación: estado `fixed` o `dismissed`).
-- [ ] 5.5 `openspec archive jsonwebtoken-12 --yes`; si queda el directorio del change, eliminarlo; renombrar `plans/PLAN-042.md` a `plans/PLAN-042-ARCHIVED.md` (verificación: no existe `openspec/changes/jsonwebtoken-12/` ni `plans/PLAN-042.md`).
+- [x] 5.2 PR a `develop` con `⬆️ deps(backend): bump jsonwebtoken 10 → 12 (#255)` y `Closes #255` (verificación: CI del PR en verde y merge completado).
+- [x] 5.3 Tras la release y el redeploy en co1, smoke OIDC real: login → callback → cookie `session` → `GET /api/auth/me` 200 → `GET /api/auth/sse-token` 200 → `/api/stream?token=` conecta → logout (verificación: sesión válida en navegador contra el despliegue).
+- [x] 5.4 Confirmar el cierre de Dependabot #79 con `gh api repos/atareao/alloy/dependabot/alerts --jq '.[] | select(.number==79) | .state'` (verificación: estado `fixed` o `dismissed`).
+- [x] 5.5 `openspec archive jsonwebtoken-12 --yes`; si queda el directorio del change, eliminarlo; renombrar `plans/PLAN-042.md` a `plans/PLAN-042-ARCHIVED.md` (verificación: no existe `openspec/changes/jsonwebtoken-12/` ni `plans/PLAN-042.md`).

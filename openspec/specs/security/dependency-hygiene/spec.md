@@ -10,17 +10,14 @@ aplicación.
 
 ### Requirement: Sin regresión funcional
 
-La unificación del gestor de paquetes MUST NOT introducir cambios de comportamiento en la
-aplicación. La suite de tests y el build MUST seguir en verde.
+La actualización de dependencias del backend MUST NOT introducir cambios de comportamiento observables fuera de los descritos en `auth/session`. La suite de tests y el build MUST seguir en verde.
 
-La verificación de este requirement se limita a los tests que no dependen de infraestructura:
-los tests de integración de `containers` que exigen un daemon Docker con los contenedores
-`alloy`/`oxinbox` en ejecución quedan fuera de su alcance.
+La verificación de este requirement se limita a los tests que no dependen de infraestructura: los tests de integración de `containers` que exigen un daemon Docker con los contenedores `alloy`/`oxinbox` en ejecución quedan fuera de su alcance.
 
 #### Scenario: Backend en verde
 
-- **Given** `backend/Cargo.lock` sin cambios
-- **When** se ejecuta `cargo clippy -- -D warnings` en `backend/`
+- **Given** `backend/Cargo.lock` actualizado con `jsonwebtoken` 12 y `rsa` 0.10
+- **When** se ejecuta `cargo test` y `cargo clippy -- -D warnings` en `backend/`
 - **Then** compila sin warnings
 - **And** la suite de tests unitarios pasa
 
@@ -39,11 +36,7 @@ los tests de integración de `containers` que exigen un daemon Docker con los co
 
 ### Requirement: Lockfiles pnpm sin vulnerabilidades parcheables
 
-Los lockfiles del proyecto (`frontend/pnpm-lock.yaml`, `backend/Cargo.lock`) MUST NOT fijar
-dependencias con advisory abierto de severidad `low`, `medium` o `high` cuando exista una
-versión parcheada dentro de un rango permitido por las dependencias que las introducen. El
-frontend MUST tener exactamente un lockfile, `frontend/pnpm-lock.yaml`. En particular, tras
-este cambio:
+Los lockfiles del proyecto (`frontend/pnpm-lock.yaml`, `backend/Cargo.lock`) MUST NOT fijar dependencias con advisory abierto de severidad `low`, `medium` o `high` cuando exista una versión parcheada dentro de un rango permitido por las dependencias que las introducen. El frontend MUST tener exactamente un lockfile, `frontend/pnpm-lock.yaml`. En particular:
 
 - `undici` MUST ser `>= 7.30.1` (introducida por `jsdom`).
 - `vite` MUST ser `>= 8.1.6` (devDependency directa).
@@ -51,6 +44,8 @@ este cambio:
 - `postcss` MUST ser `>= 8.5.23` (introducida por `vite`).
 - `source-map-js` MUST ser `>= 1.2.2` (introducida por `postcss`/`css-tree`).
 - `rustls` MUST ser `>= 0.23.46` (introducida por `bollard`/`reqwest`).
+- `jsonwebtoken` MUST ser `>= 12.0.0` (dependencia directa del backend).
+- `rsa` MUST ser `>= 0.10.0` (introducida por `jsonwebtoken`; advisory Dependabot #79).
 
 #### Scenario: Auditoría pnpm limpia
 
@@ -64,6 +59,7 @@ este cambio:
 - **Given** el estado tras el cambio
 - **When** se consulta `gh api repos/atareao/alloy/dependabot/alerts`
 - **Then** no quedan alertas en estado `open` para los paquetes listados
+- **And** la alerta #79 (`rsa`) está cerrada
 
 #### Scenario: Dependabot sigue versionando el frontend
 
@@ -71,6 +67,13 @@ este cambio:
 - **When** Dependabot analiza el ecosistema `npm` de `/frontend`
 - **Then** sigue detectando las dependencias declaradas en `frontend/package.json`
 - **And** los avisos se resuelven contra `frontend/pnpm-lock.yaml`
+
+#### Scenario: Backend sin rsa vulnerable
+
+- **Given** `backend/Cargo.lock` tras el cambio
+- **When** se ejecuta `cargo tree -i rsa`
+- **Then** la versión de `rsa` es `>= 0.10.0`
+- **And** el árbol ya no contiene `rsa` 0.9.x
 
 ### Requirement: Gestor de paquetes único en el frontend
 
