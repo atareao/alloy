@@ -205,10 +205,12 @@ tienen labels de compose y cuántos resuelven, y emite un único
 ```text
 stacks compose sin resolver al arrancar: M/N sin resolver; prefijos de label no
 resueltos: <hasta 3>. Montajes esperados: cada root de stacks al mismo path que
-en el host y el remapeo de Dockge /home/lorenzo/docker/dockge/stacks:/opt/stacks:ro
+en el host; si usas Dockge, el root de stacks de tu instalación accesible en
+/opt/stacks dentro de alloy (remapeo del path interno de Dockge)
 ```
 
-No hay WARN si todos resuelven o si no hay contenedores de compose. Un fallo al
+No hay WARN si todos resuelven o si no hay contenedores de compose. El mensaje
+es genérico: no cita paths absolutos de un home concreto (#239). Un fallo al
 listar contenedores se registra a `debug` y no impide el arranque.
 
 > [!NOTE]
