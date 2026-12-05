@@ -66,3 +66,14 @@ por HTTP plano MUST poder desactivarse explícitamente mediante la variable de e
 - **Given** el servidor con `ALLOW_INSECURE_COOKIES=1`
 - **When** se emite la cookie `session`
 - **Then** la cabecera `Set-Cookie` incluye `HttpOnly` y `SameSite=Lax` pero NO `Secure`
+
+### Requirement: cookie crate dependency SHALL be 0.18.3
+
+The `cookie` crate dependency SHALL be version 0.18.3 (security update from 0.18.1).
+
+#### Scenario: Dependency version verified
+
+- **GIVEN** the backend `Cargo.toml` and `Cargo.lock`
+- **WHEN** checking the `cookie` crate version
+- **THEN** it SHALL be 0.18.3
+- **AND** all existing auth/session tests pass without modification
