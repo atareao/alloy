@@ -19,11 +19,11 @@ inyección y disparó el incidente.
 
 El mecanismo de #222 asumía un **único** root `ALLOY_COMPOSE_STACKS_DIR` y
 `join(stacks_dir, project, rel(working_dir))`. En `co1` no se cumple: los stacks
-no viven bajo un root común (`/home/lorenzo/docker/dockge/stacks`,
-`/home/lorenzo/docker/webs`, `/home/lorenzo/docker/traefik`) y, además, **Dockge
+no viven bajo un root común (`<root-de-stacks>/dockge/stacks`,
+`<root-de-stacks>/webs`, `<root-de-stacks>/traefik`) y, además, **Dockge
 escribe labels con su propio path interno** (`/opt/stacks/<project>`), porque
-lanza `docker compose` desde dentro de su contenedor, donde el host
-`/home/lorenzo/docker/dockge/stacks` está montado como `/opt/stacks`. #229
+lanza `docker compose` desde dentro de su contenedor, donde el root de stacks de
+Dockge se monta como `/opt/stacks`. #229
 sustituye ese modelo:
 
 1. **Resolución por labels de compose**, sin variables de entorno ni label
@@ -129,51 +129,54 @@ el label `alloy.compose.path`. La resolución depende exclusivamente de los
 labels de compose del contenedor y de los roots montados al mismo path (ver
 despliegue).
 
-## Cómo habilitar / desplegar (co1, repo infra)
+## Cómo habilitar / desplegar
+
+En co1 los roots reales están documentados en [`docs/deploy-co1.md`](deploy-co1.md).
 
 Alloy resuelve el compose de cada stack leyendo los labels del contenedor. Los
 labels llevan **el path tal como lo vio quien creó el contenedor**:
 
-| Label | Valor típico en co1 | Fichero real en el host |
+| Label | Valor típico | Fichero real en el host (ejemplo) |
 |---|---|---|
-| `...project.working_dir` | `/opt/stacks/vector` | `/home/lorenzo/docker/dockge/stacks/vector` |
-| `...project.config_files` | `/opt/stacks/matrix/compose.yaml` | `/home/lorenzo/docker/dockge/stacks/matrix/compose.yaml` |
-| `...project.config_files` | `/home/lorenzo/docker/webs/martaprat.es/compose.yml` | idéntico |
-| `...project.config_files` | `/home/lorenzo/docker/traefik/compose.yaml` | idéntico |
+| `...project.working_dir` | `/opt/stacks/vector` | `/srv/stacks/vector` |
+| `...project.config_files` | `/opt/stacks/matrix/compose.yaml` | `/srv/stacks/matrix/compose.yaml` |
+| `...project.config_files` | `/srv/stacks/webs/martaprat.es/compose.yml` | idéntico |
+| `...project.config_files` | `/srv/stacks/traefik/compose.yaml` | idéntico |
 
 - Los stacks creados desde **Dockge** llevan `/opt/stacks/<project>`, que es el
   path **dentro del contenedor de Dockge** (`./stacks:/opt/stacks`).
 - Los creados desde el **host** (`webs/*`, `traefik`, el propio `dockge`) llevan
   paths de host reales.
 
-Por eso alloy necesita **dos** montajes read-only: los roots de host al mismo
-path, y el remapeo del root interno de Dockge:
+Por eso alloy necesita un montaje read-only por cada root de stacks, al mismo
+path, más el remapeo del root de Dockge a `/opt/stacks`:
 
 ```yaml
 volumes:
   - /var/run/docker.sock:/var/run/docker.sock
-  - /home/lorenzo/docker:/home/lorenzo/docker:ro        # paths de host (webs, traefik, dockge/stacks)
-  - /home/lorenzo/docker/dockge/stacks:/opt/stacks:ro   # remapeo de los labels de Dockge
+  - /srv/stacks:/srv/stacks:ro        # root de stacks del host (webs, traefik, dockge/stacks)
+  - /srv/stacks:/opt/stacks:ro        # remapeo de los labels de Dockge
 ```
 
 > [!WARNING]
-> El `/opt/stacks` **del host** es un directorio legado (restos de `dendrite`,
-> `homepage`, `matrix`, `navidrome`, `nginx-ejemplo`) **sin ningún compose**.
-> Montar `/opt/stacks:/opt/stacks:ro` parece lo natural, pero deja a todos los
-> stacks de Dockge sin resolver: sus labels apuntan al `/opt/stacks` **interno**
-> de Dockge, no a ese.
+> En hosts con Dockge, el `/opt/stacks` del host puede ser un directorio
+> heredado sin compose (restos de `dendrite`, `homepage`, `matrix`, `navidrome`,
+> `nginx-ejemplo`). Montar `/opt/stacks:/opt/stacks:ro` parece lo natural, pero
+> deja a todos los stacks de Dockge sin resolver: sus labels apuntan al
+> `/opt/stacks` **interno** de Dockge, no a ese.
 
-Con estos montajes **se resuelven todos** los stacks de co1, incluidos los que
-antes fallaban (`continuwuation`/`matrix`, `ledld_mariadb`, `lc_mariadb`,
-`mp_mariadb`, `zennotes`): `/opt/stacks/matrix/compose.yaml` se lee como
-`/home/lorenzo/docker/dockge/stacks/matrix/compose.yaml`. **No hace falta
-redeployar `matrix`** ni ningún otro stack.
+Si tu root de stacks es `/srv/stacks`, con estos montajes se resuelven todos los
+stacks de esa instalación, incluidos los que Dockge crea con labels
+`/opt/stacks/...` (`/opt/stacks/matrix/compose.yaml` se lee como
+`/srv/stacks/matrix/compose.yaml`).
 
-Verificación (dentro del contenedor `alloy`):
+Verificación (ejemplo; sustituye `<root-de-stacks>` por el root de tu
+instalación; en co1, usa los paths reales de
+[`docs/deploy-co1.md`](deploy-co1.md)), dentro del contenedor `alloy`:
 
 ```sh
 docker exec alloy test -f /opt/stacks/matrix/compose.yaml && echo OK-dockge-remap
-docker exec alloy test -f /home/lorenzo/docker/webs/martaprat.es/compose.yml && echo OK-host-path
+docker exec alloy test -f <root-de-stacks>/webs/martaprat.es/compose.yml && echo OK-host-path
 ```
 
 Si un contenedor sigue sin resolver, su label es realmente obsoleto (el path no
