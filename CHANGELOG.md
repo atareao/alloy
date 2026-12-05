@@ -1,4 +1,19 @@
 # Changelog
+
+## [0.34.1] - 2026-12-05
+
+### Bug Fixes
+
+- *(updates)* `recreate_container` rollback robusto: restaura contenedor original ante fallo en inspect/create/materialize/start tras stop+rename (#230)
+
+### Testing
+
+- 78 nuevos tests (705 total): 5 casos de rollback (inspect fail, create fail, start fail, materialize fail, rollback rename fail)
+
+### Documentation
+
+- README: badge tests 627→705, features configs inline compose, diagnóstico resolución stacks, rollback robusto updates
+
 ## [0.34.0] - 2026-12-04
 
 ### Documentation
