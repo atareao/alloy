@@ -4,6 +4,9 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use tokio::sync::{broadcast, Mutex, Notify, RwLock};
 
+use axum::extract::FromRef;
+use jsonwebtoken::{DecodingKey, EncodingKey};
+
 use crate::config::Config;
 use crate::db::DbPool;
 use crate::models::*;
@@ -141,10 +144,38 @@ pub struct OidcMetadata {
     pub jwks_uri: String,
 }
 
+/// Claves HMAC cacheadas para firmar y validar sesiones y tickets SSE.
+///
+/// Se construyen una sola vez al arrancar a partir de la configuración OIDC.
+/// Con un secreto ausente, vacío o en blanco ambas claves son `None`, de modo
+/// que la emisión falla en cerrado (`500`) y la validación en cerrado (`401`).
+#[derive(Clone)]
+pub struct SessionKeys {
+    pub encoding: Option<EncodingKey>,
+    pub decoding: Option<DecodingKey>,
+}
+
+impl SessionKeys {
+    /// Construye las claves a partir de la configuración recibida.
+    ///
+    /// No usa `Config::oidc_client_secret()` (que hace `expect`) para no
+    /// abortar cuando el secreto está ausente: un secreto ausente, vacío o en
+    /// blanco produce `None` en ambas claves.
+    pub fn from_config(config: &Config) -> Self {
+        let secret = config.oidc_client_secret.as_deref().unwrap_or("");
+        Self {
+            encoding: crate::auth::hmac_encoding_key(secret),
+            decoding: crate::auth::hmac_decoding_key(secret),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub docker: Docker,
     pub config: Config,
+    /// Claves HMAC cacheadas (una sola construcción al arrancar).
+    pub session_keys: Arc<SessionKeys>,
     pub tx: broadcast::Sender<StateEvent>,
     pub oidc_states: OidcStates,
     pub oidc_metadata: Option<OidcMetadata>,
@@ -195,6 +226,12 @@ impl axum::extract::FromRef<AppState> for Docker {
 impl axum::extract::FromRef<AppState> for Config {
     fn from_ref(state: &AppState) -> Self {
         state.config.clone()
+    }
+}
+
+impl FromRef<AppState> for Arc<SessionKeys> {
+    fn from_ref(state: &AppState) -> Self {
+        state.session_keys.clone()
     }
 }
 
@@ -412,5 +449,31 @@ mod tests {
         let c1 = http_client();
         let c2 = http_client();
         assert!(std::ptr::eq(c1, c2));
+    }
+
+    // ── SessionKeys::from_config (change hmac-key-cache) ─────
+
+    #[test]
+    fn session_keys_from_config_with_valid_secret() {
+        let cfg = Config {
+            oidc_client_secret: Some("secreto-valido".into()),
+            ..Default::default()
+        };
+        let keys = SessionKeys::from_config(&cfg);
+        assert!(keys.encoding.is_some());
+        assert!(keys.decoding.is_some());
+    }
+
+    #[test]
+    fn session_keys_from_config_with_empty_secret() {
+        for secret in [Some(""), Some("   ")] {
+            let cfg = Config {
+                oidc_client_secret: secret.map(str::to_string),
+                ..Default::default()
+            };
+            let keys = SessionKeys::from_config(&cfg);
+            assert!(keys.encoding.is_none());
+            assert!(keys.decoding.is_none());
+        }
     }
 }

@@ -28,7 +28,8 @@ use crate::config::Config;
 use crate::db as database;
 use crate::models::*;
 use crate::state::{
-    http_client, AppState, JwtValidator, OidcMetadata, OidcStates, RolledBackGuard, TerminalFailed,
+    http_client, AppState, JwtValidator, OidcMetadata, OidcStates, RolledBackGuard, SessionKeys,
+    TerminalFailed,
 };
 use crate::updates::compose_configs;
 use crate::updates::health_guard::restore_guards_from_history;
@@ -45,7 +46,7 @@ use bollard::Docker;
 /// `tower::ServiceExt::oneshot` — p. ej. las cabeceras de seguridad, que el
 /// GREEN añadirá aquí como capa externa.
 pub fn build_app(state: AppState) -> Router {
-    let secret_clone = state.config.oidc_client_secret().to_string();
+    let session_keys = state.session_keys.clone();
     let config_clone = state.config.clone();
 
     Router::new()
@@ -62,10 +63,10 @@ pub fn build_app(state: AppState) -> Router {
             move |headers: axum::http::HeaderMap,
                   mut req: axum::extract::Request,
                   next: axum::middleware::Next| {
-                let s = secret_clone.clone();
+                let keys = session_keys.clone();
                 let c = config_clone.clone();
                 async move {
-                    req.extensions_mut().insert(s);
+                    req.extensions_mut().insert(keys);
                     req.extensions_mut().insert(c);
                     auth_middleware(headers, req, next).await
                 }
@@ -358,9 +359,11 @@ async fn main() {
         restore_guards_from_history(&latest, &present)
     };
 
+    let session_keys = Arc::new(SessionKeys::from_config(&config));
     let state = AppState {
         docker: docker.clone(),
         config: config.clone(),
+        session_keys,
         tx: tx.clone(),
         oidc_states: Arc::new(Mutex::new(HashMap::new())),
         oidc_metadata,
@@ -492,8 +495,9 @@ mod tests {
     use crate::db;
     use crate::models::SessionClaims;
 
-    /// Config con los cuatro campos OIDC mínimos (necesarios para `build_app`,
-    /// que deriva el secreto de firma de sesión de `oidc_client_secret`).
+    /// Config con los cuatro campos OIDC mínimos (necesarios para `build_app`;
+    /// `build_app` construye las claves de firma de sesión con
+    /// `SessionKeys::from_config` a partir de `oidc_client_secret`).
     fn hardening_test_config() -> crate::config::Config {
         crate::config::Config {
             oidc_issuer_url: Some("http://localhost".into()),
