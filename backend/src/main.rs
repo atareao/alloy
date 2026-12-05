@@ -154,7 +154,7 @@ async fn main() {
         )
         .init();
 
-    // jsonwebtoken 10 requires explicit CryptoProvider
+    // jsonwebtoken 12 requires explicit CryptoProvider
     jsonwebtoken::crypto::rust_crypto::DEFAULT_PROVIDER
         .install_default()
         .expect("failed to install jsonwebtoken CryptoProvider");
@@ -522,7 +522,7 @@ mod tests {
         encode(
             &Header::default(),
             &claims,
-            &EncodingKey::from_secret(secret.as_ref()),
+            &EncodingKey::from_secret(secret.as_ref()).expect("test key"),
         )
         .expect("session token")
     }

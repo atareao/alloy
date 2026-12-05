@@ -182,6 +182,9 @@ async fn auth_callback(
     // Create session token (signed JWT cookie)
     let now = Utc::now().timestamp() as usize;
     let max_duration_secs = (config.session_max_duration_hours() * 3600) as usize;
+    let key = EncodingKey::from_secret(config.oidc_client_secret().as_ref()).map_err(|_| {
+        (StatusCode::INTERNAL_SERVER_ERROR, "Session creation failed").into_response()
+    })?;
     let session_token = encode(
         &Header::default(),
         &SessionClaims {
@@ -193,7 +196,7 @@ async fn auth_callback(
             exp: now + max_duration_secs,
             purpose: None,
         },
-        &EncodingKey::from_secret(config.oidc_client_secret().as_ref()),
+        &key,
     )
     .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Session creation failed").into_response())?;
 
@@ -217,9 +220,11 @@ async fn auth_me(headers: HeaderMap, State(config): State<Config>) -> Response {
     let idle_timeout_secs = config.session_idle_timeout_minutes() * 60;
     let max_duration_secs = config.session_max_duration_hours() * 3600;
     let extract = |token: &str| -> Result<serde_json::Value, Box<Response>> {
+        let key = jsonwebtoken::DecodingKey::from_secret(secret.as_ref())
+            .map_err(|_| Box::new(unauthorized_json(false, "Invalid session token")))?;
         let data = jsonwebtoken::decode::<SessionClaims>(
             token,
-            &jsonwebtoken::DecodingKey::from_secret(secret.as_ref()),
+            &key,
             &jsonwebtoken::Validation::default(),
         )
         .map_err(|_| Box::new(unauthorized_json(false, "Invalid session token")))?;
@@ -354,11 +359,8 @@ fn issue_sse_ticket(sub: &str, secret: &str) -> Result<String, jsonwebtoken::err
         iat: now,
         exp: now + SSE_TICKET_TTL_SECS as usize,
     };
-    encode(
-        &Header::default(),
-        &claims,
-        &EncodingKey::from_secret(secret.as_ref()),
-    )
+    let key = EncodingKey::from_secret(secret.as_ref())?;
+    encode(&Header::default(), &claims, &key)
 }
 
 /// Validate an SSE ticket: signature, expiry and `purpose = "sse"`.
@@ -366,16 +368,14 @@ fn validate_sse_ticket(token: &str, secret: &str) -> Result<SseTicketClaims, Res
     // Tickets are short-lived: enforce `exp` strictly (no clock-skew leeway)
     // and require the registered claims we rely on, instead of inheriting
     // whatever `jsonwebtoken` defaults to.
-    let mut validation = jsonwebtoken::Validation::default();
+    let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::HS256);
     validation.leeway = 0;
     validation.validate_exp = true;
     validation.set_required_spec_claims(&["exp", "sub"]);
-    let data = jsonwebtoken::decode::<SseTicketClaims>(
-        token,
-        &jsonwebtoken::DecodingKey::from_secret(secret.as_ref()),
-        &validation,
-    )
-    .map_err(|_| unauthorized_json(false, "Invalid SSE ticket"))?;
+    let key = jsonwebtoken::DecodingKey::from_secret(secret.as_ref())
+        .map_err(|_| unauthorized_json(false, "Invalid SSE ticket"))?;
+    let data = jsonwebtoken::decode::<SseTicketClaims>(token, &key, &validation)
+        .map_err(|_| unauthorized_json(false, "Invalid SSE ticket"))?;
 
     if data.claims.purpose != SSE_TICKET_PURPOSE {
         return Err(unauthorized_json(false, "Invalid SSE ticket"));
@@ -417,9 +417,11 @@ pub async fn auth_middleware(
 
     // Helper: validate token AND check session expiry
     let validate = |token: &str| -> Result<SessionClaims, Box<Response>> {
+        let key = jsonwebtoken::DecodingKey::from_secret(secret.as_ref())
+            .map_err(|_| Box::new(unauthorized_json(false, "Invalid session token")))?;
         let data = jsonwebtoken::decode::<SessionClaims>(
             token,
-            &jsonwebtoken::DecodingKey::from_secret(secret.as_ref()),
+            &key,
             &jsonwebtoken::Validation::default(),
         )
         .map_err(|_| Box::new(unauthorized_json(false, "Invalid session token")))?;
@@ -586,13 +588,17 @@ pub async fn auth_middleware(
     let sliding_threshold = (idle_timeout_secs as usize) / 2;
     if now.saturating_sub(claims.last_active) > sliding_threshold {
         let remaining_secs = (max_duration_secs as i64).saturating_sub((now - claims.iat) as i64);
+        // Defensivo: el middleware valida antes y con secreto vacío responde 401.
+        let key = EncodingKey::from_secret(secret.as_ref()).map_err(|_| {
+            (StatusCode::INTERNAL_SERVER_ERROR, "Session refresh failed").into_response()
+        })?;
         let new_token = encode(
             &Header::default(),
             &SessionClaims {
                 last_active: now,
                 ..claims
             },
-            &EncodingKey::from_secret(secret.as_ref()),
+            &key,
         )
         .map_err(|_| {
             (StatusCode::INTERNAL_SERVER_ERROR, "Session refresh failed").into_response()
@@ -744,6 +750,7 @@ async fn sse_token_h(
         )
             .into_response(),
         Err(e) => {
+            // Defensivo: el middleware valida antes y con secreto vacío responde 401.
             tracing::error!("Failed to issue SSE ticket: {}", e);
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -860,14 +867,14 @@ mod tests {
         let token = encode(
             &Header::default(),
             &claims,
-            &EncodingKey::from_secret(secret.as_ref()),
+            &EncodingKey::from_secret(secret.as_ref()).expect("test key"),
         )
         .expect("should create token");
         assert!(!token.is_empty());
 
         let decoded = jsonwebtoken::decode::<SessionClaims>(
             &token,
-            &jsonwebtoken::DecodingKey::from_secret(secret.as_ref()),
+            &jsonwebtoken::DecodingKey::from_secret(secret.as_ref()).expect("test key"),
             &jsonwebtoken::Validation::default(),
         )
         .expect("should verify");
@@ -884,12 +891,12 @@ mod tests {
         let token = encode(
             &Header::default(),
             &claims,
-            &EncodingKey::from_secret("correct_secret".as_ref()),
+            &EncodingKey::from_secret("correct_secret".as_ref()).expect("test key"),
         )
         .expect("should create token");
         let result = jsonwebtoken::decode::<SessionClaims>(
             &token,
-            &jsonwebtoken::DecodingKey::from_secret("wrong_secret".as_ref()),
+            &jsonwebtoken::DecodingKey::from_secret("wrong_secret".as_ref()).expect("test key"),
             &jsonwebtoken::Validation::default(),
         );
         assert!(result.is_err());
@@ -904,12 +911,12 @@ mod tests {
         let token = encode(
             &Header::default(),
             &claims,
-            &EncodingKey::from_secret("secret".as_ref()),
+            &EncodingKey::from_secret("secret".as_ref()).expect("test key"),
         )
         .expect("should create token");
         let result = jsonwebtoken::decode::<SessionClaims>(
             &token,
-            &jsonwebtoken::DecodingKey::from_secret("secret".as_ref()),
+            &jsonwebtoken::DecodingKey::from_secret("secret".as_ref()).expect("test key"),
             &jsonwebtoken::Validation::default(),
         );
         assert!(result.is_err());
@@ -930,13 +937,13 @@ mod tests {
         let token = encode(
             &Header::default(),
             &claims,
-            &EncodingKey::from_secret(secret.as_ref()),
+            &EncodingKey::from_secret(secret.as_ref()).expect("test key"),
         )
         .expect("should create token");
 
         let decoded = jsonwebtoken::decode::<SessionClaims>(
             &token,
-            &jsonwebtoken::DecodingKey::from_secret(secret.as_ref()),
+            &jsonwebtoken::DecodingKey::from_secret(secret.as_ref()).expect("test key"),
             &jsonwebtoken::Validation::default(),
         )
         .expect("should verify");
@@ -948,16 +955,9 @@ mod tests {
     }
 
     #[test]
-    fn test_session_token_empty_secret() {
-        let claims = make_claims(Duration::hours(1));
-        let result = encode(
-            &Header::default(),
-            &claims,
-            &EncodingKey::from_secret("".as_ref()),
-        );
-        assert!(result.is_ok());
-        let token = result.unwrap();
-        assert!(!token.is_empty());
+    fn test_empty_secret_key_is_rejected() {
+        assert!(EncodingKey::from_secret("".as_ref()).is_err());
+        assert!(jsonwebtoken::DecodingKey::from_secret("".as_ref()).is_err());
     }
 
     // ── auth_me extract ──────────────────────────────────────
@@ -969,14 +969,14 @@ mod tests {
         let token = encode(
             &Header::default(),
             &claims,
-            &EncodingKey::from_secret(secret.as_ref()),
+            &EncodingKey::from_secret(secret.as_ref()).expect("test key"),
         )
         .expect("should create token");
 
         let extract = |t: &str| -> Option<serde_json::Value> {
             jsonwebtoken::decode::<SessionClaims>(
                 t,
-                &jsonwebtoken::DecodingKey::from_secret(secret.as_ref()),
+                &jsonwebtoken::DecodingKey::from_secret(secret.as_ref()).expect("test key"),
                 &jsonwebtoken::Validation::default(),
             )
             .ok()
@@ -1003,7 +1003,7 @@ mod tests {
         let extract = |t: &str| -> Option<serde_json::Value> {
             jsonwebtoken::decode::<SessionClaims>(
                 t,
-                &jsonwebtoken::DecodingKey::from_secret(secret.as_ref()),
+                &jsonwebtoken::DecodingKey::from_secret(secret.as_ref()).expect("test key"),
                 &jsonwebtoken::Validation::default(),
             )
             .ok()
@@ -1030,14 +1030,14 @@ mod tests {
         let token = encode(
             &Header::default(),
             &claims,
-            &EncodingKey::from_secret(secret.as_ref()),
+            &EncodingKey::from_secret(secret.as_ref()).expect("test key"),
         )
         .expect("should create token");
 
         let extract = |t: &str| -> Option<serde_json::Value> {
             jsonwebtoken::decode::<SessionClaims>(
                 t,
-                &jsonwebtoken::DecodingKey::from_secret(secret.as_ref()),
+                &jsonwebtoken::DecodingKey::from_secret(secret.as_ref()).expect("test key"),
                 &jsonwebtoken::Validation::default(),
             )
             .ok()
@@ -1058,14 +1058,15 @@ mod tests {
         let token = encode(
             &Header::default(),
             &claims,
-            &EncodingKey::from_secret("signing_secret".as_ref()),
+            &EncodingKey::from_secret("signing_secret".as_ref()).expect("test key"),
         )
         .expect("should create token");
 
         let extract = |t: &str| -> Option<serde_json::Value> {
             jsonwebtoken::decode::<SessionClaims>(
                 t,
-                &jsonwebtoken::DecodingKey::from_secret("different_secret".as_ref()),
+                &jsonwebtoken::DecodingKey::from_secret("different_secret".as_ref())
+                    .expect("test key"),
                 &jsonwebtoken::Validation::default(),
             )
             .ok()
@@ -1098,7 +1099,7 @@ mod tests {
         let token = encode(
             &Header::default(),
             &claims,
-            &EncodingKey::from_secret(secret.as_ref()),
+            &EncodingKey::from_secret(secret.as_ref()).expect("test key"),
         )
         .expect("should create token");
 
@@ -1108,7 +1109,7 @@ mod tests {
         let extract = |t: &str| -> Result<serde_json::Value, Box<crate::auth::Response>> {
             let data = jsonwebtoken::decode::<SessionClaims>(
                 t,
-                &jsonwebtoken::DecodingKey::from_secret(secret.as_ref()),
+                &jsonwebtoken::DecodingKey::from_secret(secret.as_ref()).expect("test key"),
                 &jsonwebtoken::Validation::default(),
             )
             .map_err(|_| {
@@ -1171,7 +1172,7 @@ mod tests {
         let token = encode(
             &Header::default(),
             &claims,
-            &EncodingKey::from_secret(secret.as_ref()),
+            &EncodingKey::from_secret(secret.as_ref()).expect("test key"),
         )
         .expect("should create token");
 
@@ -1181,7 +1182,7 @@ mod tests {
         let extract = |t: &str| -> Result<serde_json::Value, Box<crate::auth::Response>> {
             let data = jsonwebtoken::decode::<SessionClaims>(
                 t,
-                &jsonwebtoken::DecodingKey::from_secret(secret.as_ref()),
+                &jsonwebtoken::DecodingKey::from_secret(secret.as_ref()).expect("test key"),
                 &jsonwebtoken::Validation::default(),
             )
             .map_err(|_| {
@@ -1234,7 +1235,7 @@ mod tests {
         let token = encode(
             &Header::default(),
             &claims,
-            &EncodingKey::from_secret(secret.as_ref()),
+            &EncodingKey::from_secret(secret.as_ref()).expect("test key"),
         )
         .expect("should create token");
 
@@ -1244,7 +1245,7 @@ mod tests {
         let extract = |t: &str| -> Result<serde_json::Value, Box<crate::auth::Response>> {
             let data = jsonwebtoken::decode::<SessionClaims>(
                 t,
-                &jsonwebtoken::DecodingKey::from_secret(secret.as_ref()),
+                &jsonwebtoken::DecodingKey::from_secret(secret.as_ref()).expect("test key"),
                 &jsonwebtoken::Validation::default(),
             )
             .map_err(|_| {
@@ -1290,7 +1291,7 @@ mod tests {
         let extract = |t: &str| -> Result<serde_json::Value, Box<crate::auth::Response>> {
             let data = jsonwebtoken::decode::<SessionClaims>(
                 t,
-                &jsonwebtoken::DecodingKey::from_secret(secret.as_ref()),
+                &jsonwebtoken::DecodingKey::from_secret(secret.as_ref()).expect("test key"),
                 &jsonwebtoken::Validation::default(),
             )
             .map_err(|_| {
@@ -1387,13 +1388,13 @@ mod tests {
         let token = encode(
             &Header::default(),
             &claims,
-            &EncodingKey::from_secret(secret.as_ref()),
+            &EncodingKey::from_secret(secret.as_ref()).expect("test key"),
         )
         .expect("should create token");
 
         let decoded = jsonwebtoken::decode::<SessionClaims>(
             &token,
-            &jsonwebtoken::DecodingKey::from_secret(secret.as_ref()),
+            &jsonwebtoken::DecodingKey::from_secret(secret.as_ref()).expect("test key"),
             &jsonwebtoken::Validation::default(),
         )
         .expect("should verify");
@@ -1424,13 +1425,13 @@ mod tests {
         let token = encode(
             &Header::default(),
             &claims,
-            &EncodingKey::from_secret(secret.as_ref()),
+            &EncodingKey::from_secret(secret.as_ref()).expect("test key"),
         )
         .expect("should create token");
 
         let decoded = jsonwebtoken::decode::<SessionClaims>(
             &token,
-            &jsonwebtoken::DecodingKey::from_secret(secret.as_ref()),
+            &jsonwebtoken::DecodingKey::from_secret(secret.as_ref()).expect("test key"),
             &jsonwebtoken::Validation::default(),
         )
         .expect("should verify");
@@ -1461,13 +1462,13 @@ mod tests {
         let token = encode(
             &Header::default(),
             &claims,
-            &EncodingKey::from_secret(secret.as_ref()),
+            &EncodingKey::from_secret(secret.as_ref()).expect("test key"),
         )
         .expect("should create token");
 
         let decoded = jsonwebtoken::decode::<SessionClaims>(
             &token,
-            &jsonwebtoken::DecodingKey::from_secret(secret.as_ref()),
+            &jsonwebtoken::DecodingKey::from_secret(secret.as_ref()).expect("test key"),
             &jsonwebtoken::Validation::default(),
         )
         .expect("should verify");
@@ -1569,7 +1570,7 @@ mod tests {
         let token = encode(
             &Header::default(),
             &claims,
-            &EncodingKey::from_secret(secret.as_ref()),
+            &EncodingKey::from_secret(secret.as_ref()).expect("test key"),
         )
         .expect("should create session token");
         (token, secret.to_string())
@@ -1947,7 +1948,7 @@ mod tests {
         encode(
             &Header::default(),
             &claims,
-            &EncodingKey::from_secret(secret.as_ref()),
+            &EncodingKey::from_secret(secret.as_ref()).expect("test key"),
         )
         .expect("session token")
     }
@@ -1968,7 +1969,7 @@ mod tests {
         encode(
             &Header::default(),
             &claims,
-            &EncodingKey::from_secret(secret.as_ref()),
+            &EncodingKey::from_secret(secret.as_ref()).expect("test key"),
         )
         .expect("sse ticket")
     }
@@ -1991,7 +1992,7 @@ mod tests {
         encode(
             &Header::default(),
             &claims,
-            &EncodingKey::from_secret(secret.as_ref()),
+            &EncodingKey::from_secret(secret.as_ref()).expect("test key"),
         )
         .expect("expired session token")
     }
@@ -2049,7 +2050,7 @@ mod tests {
 
         let decoded = jsonwebtoken::decode::<SseTicketClaims>(
             &ticket,
-            &jsonwebtoken::DecodingKey::from_secret(secret.as_ref()),
+            &jsonwebtoken::DecodingKey::from_secret(secret.as_ref()).expect("test key"),
             &jsonwebtoken::Validation::default(),
         )
         .expect("ticket válido");
@@ -2064,6 +2065,27 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .uri("/api/auth/sse-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[test]
+    fn test_issue_sse_ticket_empty_secret_fails() {
+        assert!(issue_sse_ticket("user", "").is_err());
+    }
+
+    #[tokio::test]
+    async fn test_middleware_empty_secret_returns_401() {
+        let app = sse_ticket_test_app("", sse_ticket_config());
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/containers")
+                    .header(header::COOKIE, "session=whatever")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -2252,7 +2274,7 @@ mod tests {
         let token = encode(
             &Header::default(),
             &claims,
-            &EncodingKey::from_secret(secret.as_ref()),
+            &EncodingKey::from_secret(secret.as_ref()).expect("test key"),
         )
         .expect("token");
         let app = sse_ticket_test_app(secret, sse_ticket_config());
@@ -2277,7 +2299,7 @@ mod tests {
         let ticket = make_sse_ticket(secret, "user-1", 60);
         let result = jsonwebtoken::decode::<SessionClaims>(
             &ticket,
-            &jsonwebtoken::DecodingKey::from_secret(secret.as_ref()),
+            &jsonwebtoken::DecodingKey::from_secret(secret.as_ref()).expect("test key"),
             &jsonwebtoken::Validation::default(),
         );
         assert!(

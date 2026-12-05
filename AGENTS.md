@@ -36,7 +36,8 @@ El detalle largo de arquitectura, API y stack está en `docs/` (ver la tabla fin
 ## 3. Trampas del proyecto (quirks — literal)
 
 - **OIDC es obligatorio** — no existe fallback a JWT simple. El servidor aborta si faltan vars OIDC.
-- **jsonwebtoken v10+** requiere `DEFAULT_PROVIDER.install_default()` explícito al startup.
+- **jsonwebtoken v10–v12** requiere `DEFAULT_PROVIDER.install_default()` explícito al startup.
+- **jsonwebtoken v12**: `EncodingKey::from_secret`/`DecodingKey::from_secret` devuelven `Result` (rechazan secreto HMAC vacío); `rsa` sube a 0.10.
 - La cookie de sesión se firma con `oidc_client_secret` (no hay `SESSION_SECRET` separado).
 - `JwtValidator` es estilo PocketID/oxinbox: usa JWKS en vez de secret compartido.
 - Docker Compose stacks se descubren automáticamente via `docker compose ls --format json`.
