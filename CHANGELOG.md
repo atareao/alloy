@@ -1,10 +1,19 @@
 # Changelog
+## [0.34.7] - 2026-12-05
+
+### Other
+
+- *(backend)* Bump cookie 0.18.1 → 0.18.3 (security fix, Dependabot #78)
 ## [0.34.6] - 2026-12-05
 
 ### Documentation
 
 - *(deploy)* Ejemplo con :latest en vez de 0.28.0 (#250)
 - *(openspec)* Archiva example-image-latest (#250)
+
+### Miscellaneous Tasks
+
+- Release v0.34.6
 ## [0.34.5] - 2026-12-05
 
 ### Documentation
