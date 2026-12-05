@@ -11,6 +11,7 @@ Procedimiento para (re)desplegar Alloy en el servidor `co1` **pinchando una vers
 - **Dominio**: `https://alloy.territoriolinux.es` (Traefik, red `proxy`).
 - **Socket**: `/var/run/docker.sock` montado; `group_add: ["999"]` (GID del socket) para el usuario no privilegiado `app`.
 - **Stacks read-only**: alloy monta `/home/lorenzo/docker:/home/lorenzo/docker:ro` **y** `/home/lorenzo/docker/dockge/stacks:/opt/stacks:ro`. Los labels de Dockge apuntan a `/opt/stacks/<project>` (su path interno), así que sin ese remapeo las recreaciones con `configs:` inline fallan en fail-closed. El `/opt/stacks` del host es legado y está vacío: **no** lo montes. Detalle: [`docs/compose-inline-configs.md`](compose-inline-configs.md).
+- **Credenciales de registry (digest)**: para resolver el digest de imágenes en registries privados/autenticados (p. ej. Gitea), monta el secreto `/run/secrets/alloy-registry-auth` o usa `DOCKER_CONFIG`; `/root/.docker/config.json` **no aplica** al usuario `app` (no-root). Detalle: [`docs/registry-auth-digest.md`](registry-auth-digest.md).
 
 ## Requisitos
 
