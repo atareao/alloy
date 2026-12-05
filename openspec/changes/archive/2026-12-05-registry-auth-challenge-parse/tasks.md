@@ -25,5 +25,5 @@
 
 - [x] `@rust-reviewer` sobre el diff.
 - [x] `docs/registry-auth-digest.md`: nota de challenge por pares y `service` del header.
-- [ ] E2E en co1: `POST /api/check-update/<container>` sobre imagen de `gitea.territoriolinux.es` → `Resolved` (sin WARN `DEGRADED`).
-- [ ] PR a `develop` (`🐛 fix(digest): ...`, `Closes #240`).
+- [x] E2E en co1: `POST /api/check-update/<container>` sobre imagen de `gitea.territoriolinux.es` → `Resolved` (sin WARN `DEGRADED`).
+- [x] PR a `develop` (`🐛 fix(digest): ...`, `Closes #240`).

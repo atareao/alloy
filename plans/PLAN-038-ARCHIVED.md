@@ -3,7 +3,8 @@
 **Issue:** [#240](https://github.com/atareao/alloy/issues/240)
 **Change OpenSpec:** `openspec/changes/registry-auth-challenge-parse/`
 **Fecha:** 2026-12-05
-**Estado:** propuesto (pendiente de aprobación del spec)
+**Estado:** cerrado. PR #241/#242, release v0.34.3, desplegado en co1; E2E OK
+(`OK manifest_digest=... config_digest=...`, sin DEGRADED); change archivado.
 
 ## Objetivo
 
