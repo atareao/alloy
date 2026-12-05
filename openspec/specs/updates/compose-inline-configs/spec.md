@@ -89,7 +89,7 @@ Cadena de resolución (primera que resuelva gana):
 
 Detección de fichero dentro de un directorio: se prueban en orden `compose.yaml`, `compose.yml`, `docker-compose.yaml`, `docker-compose.yml`.
 
-Los roots de stacks SHALL montarse en alloy al **mismo path** que en el host, y SHALL incluirse el remapeo del root interno de Dockge (`/home/lorenzo/docker/dockge/stacks:/opt/stacks:ro`) porque Dockge escribe labels con su propio path interno. Un label realmente obsoleto (path inexistente incluso con el remapeo) no se puede resolver dinámicamente: se corrige redeployando el stack (lo que reescribe los labels) o, si ya existe cache de targets, se usa el cache.
+Los roots de stacks SHALL montarse en alloy al **mismo path** que en el host. Cuando los stacks los gestione Dockge, SHALL existir además el remapeo del root de stacks de esa instalación a `/opt/stacks` (Dockge escribe labels con su propio path interno), pero el path concreto es responsabilidad de cada despliegue: la documentación y los mensajes de alloy NO SHALL citar paths absolutos de un home concreto. Un label realmente obsoleto (path inexistente incluso con el remapeo) no se puede resolver dinámicamente: se corrige redeployando el stack (lo que reescribe los labels) o, si ya existe cache de targets, se usa el cache.
 
 Contrato (firma propuesta):
 
@@ -109,15 +109,15 @@ pub struct ResolvedCompose {
 
 #### Scenario: Resolución por working_dir
 
-- **GIVEN** un contenedor con label `working_dir=/home/lorenzo/docker/dockge/stacks/vector` que contiene `compose.yaml`
+- **GIVEN** un contenedor con label `working_dir=<root-del-stack>/vector` que contiene `compose.yaml`
 - **WHEN** se resuelve el stack
-- **THEN** se usa ese directorio y se lee `/home/lorenzo/docker/dockge/stacks/vector/compose.yaml`
+- **THEN** se usa ese directorio y se lee `<root-del-stack>/vector/compose.yaml`
 
 #### Scenario: Resolución por config_files cuando falta working_dir
 
-- **GIVEN** un contenedor sin label `working_dir` pero con `config_files=/home/lorenzo/docker/webs/martaprat.es/compose.yml`
+- **GIVEN** un contenedor sin label `working_dir` pero con `config_files=<root-del-stack>/webs/martaprat.es/compose.yml`
 - **WHEN** se resuelve el stack
-- **THEN** se usa el directorio padre `/home/lorenzo/docker/webs/martaprat.es` y se detecta `compose.yml`
+- **THEN** se usa el directorio padre `<root-del-stack>/webs/martaprat.es` y se detecta `compose.yml`
 
 #### Scenario: Fichero compose.yml (no .yaml)
 
@@ -245,14 +245,21 @@ pub struct UnresolvedSummary {
 pub fn summarize_unresolved(labels: &[HashMap<String, String>]) -> UnresolvedSummary;
 ```
 
-El `WARN` de arranque SHALL incluir `unresolved/compose_containers`, los prefijos de muestra y el mapeo de montaje esperado (roots al mismo path + remapeo de Dockge). Si `compose_containers == 0` o `unresolved == 0`, NO SHALL emitirse.
+El `WARN` de arranque SHALL incluir `unresolved/compose_containers`, los prefijos de muestra y una indicación genérica del mapeo de montaje esperado: cada root de stacks al mismo path que en el host y, si se usa Dockge, su root de stacks accesible en `/opt/stacks` dentro de alloy. El mensaje NO SHALL contener paths absolutos de un home concreto (p. ej. `/home/<usuario>/...`). Si `compose_containers == 0` o `unresolved == 0`, NO SHALL emitirse.
 
 #### Scenario: Arranque con stacks sin resolver
 
 - **GIVEN** 5 contenedores en marcha con labels de compose y ninguno resoluble
 - **WHEN** alloy arranca
 - **THEN** emite un único `WARN` con `5/5 sin resolver` y hasta 3 prefijos de label
-- **AND** el `WARN` incluye el mapeo de montaje esperado
+- **AND** el `WARN` incluye la indicación genérica del mapeo de montaje esperado
+
+#### Scenario: WARN sin paths personales
+
+- **GIVEN** cualquier conjunto de contenedores de compose sin resolver
+- **WHEN** alloy emite el `WARN` de arranque
+- **THEN** el mensaje no contiene ningún path absoluto que empiece por `/home/`
+- **AND** menciona `/opt/stacks` solo como destino del remapeo de Dockge, sin citar el origen concreto
 
 #### Scenario: Arranque con todo resuelto
 
