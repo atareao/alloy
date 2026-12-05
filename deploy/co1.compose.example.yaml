@@ -1,5 +1,5 @@
 # Ejemplo versionado del stack de Alloy en co1 (Dockge).
-# Copia a /home/lorenzo/docker/dockge/stacks/alloy/compose.yaml y ajusta el .env.
+# Copia a un directorio de stacks de tu host (p. ej. /srv/stacks/alloy/compose.yaml) y ajusta el .env.
 #
 # CLAVE: la imagen se pincha a una VERSIÓN EXPLÍCITA (:X.Y.Z). NUNCA uses :latest
 # como referencia desplegada: haría el deploy no reproducible.
@@ -26,16 +26,19 @@ services:
       # Alloy resuelve el compose de cada stack con los labels
       # com.docker.compose.project.{working_dir,config_files} del contenedor.
       # Esos labels llevan el path tal como lo vio quien creó el contenedor:
-      #  · Dockge crea los stacks DESDE SU CONTENEDOR, donde el host
-      #    /home/lorenzo/docker/dockge/stacks está montado como /opt/stacks,
-      #    así que sus labels dicen /opt/stacks/<project> (path interno de Dockge).
-      #  · Los stacks creados desde el host (webs, traefik, dockge) llevan paths
-      #    de host reales.
-      # Por eso se montan las dos cosas: los roots de host y el remapeo de Dockge.
-      # OJO: el /opt/stacks DEL HOST es un directorio legado SIN compose; montarlo
-      # dejaría a todos los stacks de Dockge sin resolver.
-      - /home/lorenzo/docker:/home/lorenzo/docker:ro
-      - /home/lorenzo/docker/dockge/stacks:/opt/stacks:ro
+      #  · Los stacks creados desde el host deben vivir bajo un root estable
+      #    (/srv/stacks en este ejemplo) y montarse a ese MISMO path.
+      #  · Dockge crea los stacks DESDE SU CONTENEDOR, donde el root de stacks
+      #    de tu Dockge (aquí /srv/stacks) está montado como /opt/stacks, así
+      #    que sus labels dicen /opt/stacks/<project> (path interno de Dockge).
+      # Por eso se monta el root de stacks a ambos paths: el real del host
+      # (/srv/stacks) y el remapeo de Dockge (/opt/stacks).
+      # OJO: no montes el /opt/stacks DEL HOST como origen (puede ser un
+      # directorio legado sin compose); usa el root real de stacks arriba.
+      - /srv/stacks:/srv/stacks:ro
+      - /srv/stacks:/opt/stacks:ro
+      # Cada root adicional de stacks (p. ej. webs, traefik) necesita su propio
+      # montaje :ro al mismo path del host; si no, sus labels no resolverán.
     # GID del socket de Docker en el host (999 en co1) para el usuario no privilegiado `app`.
     group_add:
       - "999"
