@@ -30,6 +30,6 @@ versión que envejece, sin contradecir el consejo de pinear en producción.
 
 ## Criterios de aceptación
 
-- [ ] El ejemplo referencia `:latest` y ya no menciona 0.28.0.
-- [ ] El comentario recomienda pin `:X.Y.Z` en producción sin autocontradecirse.
-- [ ] YAML válido; solo cambia el ejemplo.
+- [x] El ejemplo referencia `:latest` y ya no menciona 0.28.0.
+- [x] El comentario recomienda pin `:X.Y.Z` en producción sin autocontradecirse.
+- [x] YAML válido; solo cambia el ejemplo.
