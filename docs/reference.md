@@ -23,7 +23,7 @@ El frontend usa `useMediaQuery("(max-width: 768px)")` para detectar mobile. Patr
 - **Policy section**: `Stack` vertical (Política + botón Configurar en dos filas)
 - **Check/Desmon buttons**: solo icono (texto en `Tooltip`)
 - **Tema**: switch en ConfigPage, no en header
-- **Login**: imagen `icon-512x512.jpg`
+- **Login**: imagen `icon-512x512.png`
 ### Development Workflow
 
 1. Editar backend (`backend/src/*.rs`) o frontend (`frontend/src/`)
