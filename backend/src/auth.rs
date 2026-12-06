@@ -2288,9 +2288,8 @@ mod tests {
             encoding: hmac_encoding_key(""),
             decoding: hmac_decoding_key(""),
         };
-        let error = session_encoding_key(&keys)
-            .err()
-            .expect("sin clave de firma la emisión debe fallar");
+        let error =
+            session_encoding_key(&keys).expect_err("sin clave de firma la emisión debe fallar");
         assert_eq!(error.status(), StatusCode::INTERNAL_SERVER_ERROR);
         let body = body_string(error).await;
         assert!(
