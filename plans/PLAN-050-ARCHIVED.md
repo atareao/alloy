@@ -3,7 +3,7 @@
 **Issue:** #281
 **Rama:** `feature/pwa-icons-maskable` (desde `develop`)
 **OpenSpec change:** `openspec/changes/pwa-icons-maskable/` (delta sobre `frontend/brand-assets`)
-**Estado:** propuesto — pendiente de aprobación del spec y de la ejecución TDD
+**Estado:** completado — merge `b53e7c4` (#282) y change archivado como `2026-12-06-pwa-icons-maskable`
 
 > `PLAN-047` sigue reservado por el handoff para la higiene de planes.
 
