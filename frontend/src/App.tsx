@@ -462,7 +462,7 @@ export default function App({ colorScheme, setColorScheme }: AppProps) {
           >
             {/* Left: logo + name */}
             <Flex align="center" gap="small">
-              <img src="/icon-48x48.png" width="28" height="28" alt="Alloy" />
+              <img src="/icon-192x192.png" width="28" height="28" alt="Alloy" />
               <Title level={4} style={{ margin: 0, whiteSpace: "nowrap" }}>
                 Alloy
               </Title>
