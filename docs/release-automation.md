@@ -86,3 +86,10 @@ Los scripts embebidos (`run:`) deben comillar las escrituras a los ficheros de e
 - Probar `release.yml` (jobs `build`/`release`/`docker`) con un `workflow_dispatch` real.
 - Valorar migrar de PAT a **GitHub App** para evitar caducidades.
 - `release.yml` no se ha ejecutado desde su reescritura (sept-2026).
+
+## Nota — sincronía de versión
+
+`current_version` de `.vampus.yml` debe coincidir **siempre** con el último tag publicado y con
+`version` de `backend/Cargo.toml`. En un bump manual (como `bd03bfc`, v0.34.9) hay que actualizar
+los tres; si no, `release-prepare` ejecuta `vampus upgrade` desde una versión ya publicada, y el
+`git tag` falla con `tag 'vX.Y.Z' already exists` (exit 128). Ejemplo real: run 47638326409.
