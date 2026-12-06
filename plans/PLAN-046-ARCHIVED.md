@@ -1,4 +1,4 @@
-# PLAN-046: Comprehensive Dependency Updates
+# PLAN-046: Comprehensive Dependency Updates — ✅ COMPLETADO (2026-12-06)
 
 ## Goal
 Update all Rust (backend) and Node.js (frontend) dependencies to their latest versions to prevent future Dependabot alerts and keep the project secure and current.
@@ -114,3 +114,13 @@ Conversión `inspect → ContainerCreateBody`: bollard no expone `From<Container
 Fallo silencioso mitigado: al ser enums cerrados, un estado desconocido emitido por un daemon (compat Podman) haría fallar la deserialización de toda la lista; los listados ahora registran `tracing::warn!` y devuelven lista vacía en vez de tragarse el error con `unwrap_or_default()`.
 
 TLS: `reqwest` 0.13 pasa de `native-tls`/OpenSSL a **rustls + aws-lc-rs** → el `Dockerfile` deja de necesitar `openssl-dev`/`openssl-libs-static` y CI valida el build musl (`backend-builder`) en cada PR.
+
+## Cierre (2026-12-06)
+
+Completado y mergeado en `develop` vía PR #270 (issue #269). Change OpenSpec
+`deps-rust-2026-12` archivado como `openspec/changes/archive/2026-12-06-deps-rust-2026-12/`;
+spec resultante en `openspec/specs/backend/dependencies/spec.md`.
+
+Fuera de alcance, con motivo:
+- `cookie` 0.19.0-rc.0: rompe `Display`/`to_string()` de `Cookie` (cabecera `SET_COOKIE` en `auth.rs`). Esperar estable.
+- `@types/node` 26: requiere runtime Node 26 (`engines: ^24.15`). Posponer hasta subir Node.
