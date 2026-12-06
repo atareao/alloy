@@ -3,7 +3,7 @@
 **Issue:** #275
 **Rama:** `feature/node-26` (desde `develop`)
 **OpenSpec change:** `openspec/changes/node-26/` (proposal + deltas `frontend/deps` y `ci/frontend-verification`)
-**Estado:** propuesto — pendiente de aprobación del spec y de la ejecución TDD
+**Estado:** completado — merge `a62cc57` (#276) y change archivado como `2026-12-06-node-26`
 
 ## Objetivo
 
