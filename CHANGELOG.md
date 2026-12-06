@@ -1,15 +1,69 @@
 # Changelog
+## [0.35.0] - 2026-12-06
+
+### Bug Fixes
+
+- *(release)* Alinear .vampus.yml con la versión 0.34.9 (#287)
+
+### Documentation
+
+- *(openspec)* Archiva deps-rust-2026-12 y cierra PLAN-046 (#271)
+- *(openspec)* Archiva lint-all-targets (#274)
+- *(openspec)* Archiva node-26 (#277)
+- *(openspec)* Archiva pwa-icons (#280)
+- *(openspec)* Archiva pwa-icons-maskable (#283)
+
+### Features
+
+- *(brand)* Adoptar el nuevo set de iconos y favicon como identidad por defecto (#279)
+- *(brand)* Añadir icono maskable de 512 para Android (#282)
+
+### Miscellaneous Tasks
+
+- *(clippy)* Lintea también los targets de test (--all-targets) (#273)
+
+### Other
+
+- Merge v0.34.9 into develop
+- *(node)* Migrar toolchain a Node 26 (LTS) y @types/node 26 (#276)
+
+### Testing
+
+- *(containers)* Cubrir el stop idempotente y archivar el PLAN raíz (#285)
 ## [0.34.9] - 2026-12-06
 
-### Fixed
+### Bug Fixes
 
-- *(config)* Fail-fast arranque si `OIDC_CLIENT_SECRET` está vacío o solo espacios (#260)
+- *(auth)* Restas saturantes en expiración de sesión (#262)
 
-### Changed
+### Documentation
 
-- *(auth)* Claves HMAC cacheadas en `AppState` vía `Arc<SessionKeys>`, único punto `from_secret` (#261)
-- *(auth)* Restas saturantes en expiración de sesión: timestamp futuro → 0 transcurrido, sin panic (#262)
+- *(openspec)* Archiva jsonwebtoken-12 (#255)
+- *(plans)* Archiva planes obsoletos de cookie (#228, #78)
+- *(openspec)* Archiva fail-fast-oidc-secret (#260)
+- *(openspec)* Archiva hmac-key-cache (#261)
+- *(openspec)* Archiva saturating-expiry (#262)
 
+### Features
+
+- *(config)* Abortar arranque si OIDC_CLIENT_SECRET está vacío
+
+### Miscellaneous Tasks
+
+- Update Cargo.lock for v0.34.9
+
+### Other
+
+- V0.34.9
+
+### Refactor
+
+- *(auth)* Claves HMAC cacheadas en AppState (#261)
+## [0.34.8] - 2026-12-05
+
+### Miscellaneous Tasks
+
+- Release v0.34.8
 
 ### Other
 
