@@ -45,12 +45,12 @@ dejó `.vampus.yml` en 0.34.8; el bot taggeó `v0.34.8` → `fatal: tag 'v0.34.8
 
 ## Criterios de aceptación
 
-- [ ] Guard exit 0 sobre el estado actual del repo (`current_version` 0.35.1, tag `v0.35.1`).
-- [ ] Fixture Cargo.toml 0.34.9 / `.vampus.yml` 0.34.8 → exit 1 nombrando ambos.
-- [ ] Fixture `current_version` 0.34.8 / tag `v0.34.9` → exit 1 «por detrás del último tag».
-- [ ] Suite de tests verde y sin tocar el árbol de trabajo.
-- [ ] `ci.yml` ejecuta el guard en PR y push; `release-prepare.yml` antes del bump.
-- [ ] `actionlint` y `openspec validate` en verde.
+- [x] Guard exit 0 sobre el estado actual del repo (`current_version` 0.35.1, tag `v0.35.1`).
+- [x] Fixture Cargo.toml 0.34.9 / `.vampus.yml` 0.34.8 → exit 1 nombrando ambos.
+- [x] Fixture `current_version` 0.34.8 / tag `v0.34.9` → exit 1 «por detrás del último tag».
+- [x] Suite de tests verde y sin tocar el árbol de trabajo.
+- [x] `ci.yml` ejecuta el guard en PR y push; `release-prepare.yml` antes del bump.
+- [x] `actionlint` y `openspec validate` en verde.
 
 ## Riesgos
 
