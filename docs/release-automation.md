@@ -87,9 +87,33 @@ Los scripts embebidos (`run:`) deben comillar las escrituras a los ficheros de e
 - Valorar migrar de PAT a **GitHub App** para evitar caducidades.
 - `release.yml` no se ha ejecutado desde su reescritura (sept-2026).
 
-## Nota — sincronía de versión
+===INICIO DOC===
+## Guard de sincronía de versión
 
-`current_version` de `.vampus.yml` debe coincidir **siempre** con el último tag publicado y con
-`version` de `backend/Cargo.toml`. En un bump manual (como `bd03bfc`, v0.34.9) hay que actualizar
-los tres; si no, `release-prepare` ejecuta `vampus upgrade` desde una versión ya publicada, y el
-`git tag` falla con `tag 'vX.Y.Z' already exists` (exit 128). Ejemplo real: run 47638326409.
+La sincronía **no depende de recordarla a mano**. `scripts/check-version-sync.sh [repo-root]`
+comprueba cuatro invariantes y falla con exit 1 nombrando fichero y valores:
+
+1. `current_version` de `.vampus.yml` == `version` de `[package]` en `backend/Cargo.toml`.
+2. `current_version` == primera entrada `## [X.Y.Z]` de `CHANGELOG.md`.
+3. Cada `replaces[].pattern` de `.vampus.yml` casa al menos una línea de su `file`.
+4. `current_version` no va por detrás del mayor tag `vX.Y.Z` alcanzable desde `HEAD`
+   (igualdad válida: en `main`/`develop` tras un release la versión coincide con el último tag).
+   Solo se consideran tags de release con ese formato exacto; un tag de pre-release
+   (`v1.0.0-rc.1`) no participa en la comparación.
+
+Dónde se ejecuta:
+
+- `.github/workflows/ci.yml`, job `version-sync`, en cada PR y push a `main` y `develop`.
+- `.github/workflows/release-prepare.yml`, antes de `vampus upgrade`: si falla, no hay bump ni tag.
+
+Arreglo en local:
+
+```bash
+./scripts/check-version-sync.sh .          # dice qué fichero diverge y con qué valores
+# iguala .vampus.yml con la versión correcta y repite
+./scripts/tests/check-version-sync.test.sh # 9/9, suite offline sin red ni daemon
+```
+
+Histórico: el guard existe por el fallo de v0.34.8 (run 47638326409), donde un bump manual
+(`bd03bfc`) dejó `.vampus.yml` atrás y `git tag` colisionó con un tag ya existente.
+===FIN DOC===
