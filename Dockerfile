@@ -3,12 +3,11 @@
 # ═══════════════════════════════════════════════════════════════
 FROM docker.io/library/rust:alpine3.23 AS backend-builder
 
+# TLS con rustls + aws-lc-rs (aws-lc-sys compila C con `cc` y trae bindings pregenerados
+# para *-unknown-linux-musl): no se enlaza OpenSSL, así que no hacen falta sus paquetes.
 RUN apk add --no-cache --update \
     build-base \
-    musl-dev \
-    pkgconfig \
-    openssl-dev \
-    openssl-libs-static
+    musl-dev
 
 WORKDIR /build
 
