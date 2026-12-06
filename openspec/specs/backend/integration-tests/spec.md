@@ -20,7 +20,7 @@ Ningún test que requiera daemon MUST contarse como `passed` cuando no se ha eje
 - **When** se ejecuta `cargo test` en `backend/`
 - **Then** la suite termina con exit 0
 - **And** el resumen no muestra fallos
-- **And** los 12 tests de integración aparecen como `ignored`
+- **And** los 17 tests de integración aparecen como `ignored`
 
 #### Scenario: Ejecución por defecto no toca el daemon
 
@@ -118,3 +118,18 @@ ausentes. Para garantizarlo, la creación del esquema MUST estar en un único pu
 - **Given** una columna que `init_db()` añade a `containers` (por migración)
 - **When** `test_pool()` crea su esquema
 - **Then** esa columna también existe en el esquema de test
+
+### Requirement: Cobertura opt-in del stop idempotente
+Los tests de integración MUST incluir un caso marcado `#[ignore]` que verifique que parar un contenedor ya detenido devuelve `Ok(())`, y MUST NOT contarse como `passed` cuando se ejecuta `cargo test` por defecto.
+
+#### Scenario: El stop idempotente no se ejecuta por defecto
+
+- **Given** un entorno sin socket de Podman accesible
+- **When** se ejecuta `cargo test` por defecto
+- **Then** el test de stop idempotente no se ejecuta y permanece `ignored`
+
+#### Scenario: Ejecución explícita con daemon disponible
+
+- **Given** un daemon de contenedores accesible
+- **When** se ejecuta `just test-integration` o `cargo test -- --ignored`
+- **Then** los tests de integración se ejecutan, provisionan sus propios fixtures y terminan con éxito

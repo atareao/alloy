@@ -1000,6 +1000,51 @@ mod tests {
         assert_eq!(name2.as_deref(), Some(f2.name()));
     }
 
+    // ── stop_container ───────────────────────────────────────
+
+    #[ignore = "requiere daemon de contenedores y red (pull de la imagen de fixture alpine)"]
+    #[tokio::test]
+    async fn test_integration_stop_container_es_idempotente_sobre_un_contenedor_parado() {
+        let docker = podman_client();
+        let f = FixtureContainer::run("alloy-it").await;
+
+        // El primer stop solo ejercita 200 → 304 si el fixture sigue vivo; sin esta
+        // comprobación un fixture muerto prematuramente daría 304 → 304 y falso verde.
+        let state = find_container_by_name(&docker, f.name())
+            .await
+            .expect("el fixture debe existir antes de pararlo")
+            .state
+            .map(|s| s.to_string());
+        assert_eq!(
+            state.as_deref(),
+            Some("running"),
+            "el fixture debe estar running antes del primer stop"
+        );
+
+        // Primera parada: el fixture está `running`, así que el daemon responde 200.
+        stop_container(&docker, f.name())
+            .await
+            .expect("la primera parada debería funcionar");
+
+        // Segunda parada: el daemon responde 304 y bollard 0.22 lo mapea a
+        // `Ok(StopContainerResult::AlreadyStopped)`, que `stop_container` descarta
+        // con `map(|_| ())`. Recrear un contenedor ya parado no falla aquí
+        // (ver `backend/src/updates/engine.rs`).
+        let result = stop_container(&docker, f.name()).await;
+        assert!(
+            result.is_ok(),
+            "un segundo stop debe ser Ok (304/AlreadyStopped), fue: {result:?}"
+        );
+
+        // El daemon sigue respondiendo y el contenedor permanece parado.
+        // `FixtureContainer::drop` se encarga de eliminarlo al final del test.
+        let container = find_container_by_name(&docker, f.name())
+            .await
+            .expect("el contenedor debe seguir existiendo tras pararlo");
+        let state = container.state.map(|s| s.to_string());
+        assert_eq!(state.as_deref(), Some("exited"));
+    }
+
     // ── Port parsing ─────────────────────────────────────────
 
     #[ignore = "requiere daemon de contenedores y red (pull de la imagen de fixture alpine)"]
