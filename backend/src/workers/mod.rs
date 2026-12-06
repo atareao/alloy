@@ -14,7 +14,7 @@ pub async fn cleanup_worker(docker: Docker) {
         tick.tick().await;
         tracing::info!("🧹 cleanup_worker: prunando imágenes dangling");
         match docker
-            .prune_images(None::<bollard::image::PruneImagesOptions<&str>>)
+            .prune_images(None::<bollard::query_parameters::PruneImagesOptions>)
             .await
         {
             Ok(report) => tracing::info!(

@@ -103,6 +103,26 @@ jobs:
         working-directory: frontend
         run: pnpm run lint
 
+  docker-build:
+    name: Compilación de release en imagen (musl + rustls/aws-lc-rs)
+    runs-on: ubuntu-latest
+    needs: test
+    # Solo lectura: no se publica ninguna imagen.
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+      - name: Configurar Buildx
+        uses: docker/setup-buildx-action@v3
+      - name: Construir stage backend-builder
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: backend-builder
+          push: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
   workflows:
     runs-on: ubuntu-latest
     permissions:

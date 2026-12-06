@@ -6,12 +6,12 @@
 
 use std::future::Future;
 
-use bollard::container::UploadToContainerOptions;
-use bollard::container::{
-    Config, CreateContainerOptions, RemoveContainerOptions, RenameContainerOptions,
-    StopContainerOptions,
-};
+use bollard::models::ContainerCreateBody;
 use bollard::models::ContainerInspectResponse;
+use bollard::query_parameters::{
+    CreateContainerOptionsBuilder, DownloadFromContainerOptionsBuilder, RemoveContainerOptions,
+    RenameContainerOptions, StopContainerOptions, UploadToContainerOptionsBuilder,
+};
 use bollard::Docker;
 use bytes::Bytes;
 
@@ -46,7 +46,7 @@ pub trait RecreateEngine: Send + Sync {
     fn create(
         &self,
         name: &str,
-        config: Config<String>,
+        config: ContainerCreateBody,
     ) -> impl Future<Output = Result<(), String>> + Send;
     /// Arranca un contenedor por nombre.
     fn start(&self, name: &str) -> impl Future<Output = Result<(), String>> + Send;
@@ -71,7 +71,9 @@ pub trait RecreateEngine: Send + Sync {
 impl RecreateEngine for Docker {
     fn stop(&self, id: &str) -> impl Future<Output = Result<(), String>> + Send {
         let fut = self.stop_container(id, None::<StopContainerOptions>);
-        async move { fut.await.map_err(|e| e.to_string()) }
+        // bollard 0.22: un 304 se mapea a `Ok(AlreadyStopped)` → `()` (antes
+        // era `Err`), así que recrear un contenedor ya parado no falla aquí.
+        async move { fut.await.map(|_| ()).map_err(|e| e.to_string()) }
     }
 
     fn rename(&self, id: &str, name: &str) -> impl Future<Output = Result<(), String>> + Send {
@@ -88,31 +90,33 @@ impl RecreateEngine for Docker {
         &self,
         name: &str,
     ) -> impl Future<Output = Result<ContainerInspectResponse, String>> + Send {
-        let fut = self.inspect_container(name, None::<bollard::container::InspectContainerOptions>);
+        let fut = self.inspect_container(
+            name,
+            None::<bollard::query_parameters::InspectContainerOptions>,
+        );
         async move { fut.await.map_err(|e| e.to_string()) }
     }
 
     fn create(
         &self,
         name: &str,
-        config: Config<String>,
+        config: ContainerCreateBody,
     ) -> impl Future<Output = Result<(), String>> + Send {
         let fut = self.create_container(
-            Some(CreateContainerOptions {
-                name: name.to_string(),
-                platform: None,
-            }),
+            Some(CreateContainerOptionsBuilder::new().name(name).build()),
             config,
         );
         async move { fut.await.map(|_| ()).map_err(|e| e.to_string()) }
     }
 
     fn start(&self, name: &str) -> impl Future<Output = Result<(), String>> + Send {
-        let fut = self.start_container::<String>(
+        let fut = self.start_container(
             name,
-            None::<bollard::container::StartContainerOptions<String>>,
+            None::<bollard::query_parameters::StartContainerOptions>,
         );
-        async move { fut.await.map_err(|e| e.to_string()) }
+        // bollard 0.22: un 304 se mapea a `Ok(AlreadyStarted)` → `()` (antes
+        // era `Err`), de modo que arrancar un contenedor ya arrancado no falla.
+        async move { fut.await.map(|_| ()).map_err(|e| e.to_string()) }
     }
 
     fn remove(&self, id: &str) -> impl Future<Output = Result<(), String>> + Send {
@@ -128,11 +132,8 @@ impl RecreateEngine for Docker {
     ) -> impl Future<Output = Result<(), String>> + Send {
         let fut = self.upload_to_container(
             name,
-            Some(UploadToContainerOptions {
-                path: path.to_string(),
-                no_overwrite_dir_non_dir: String::new(),
-            }),
-            tar,
+            Some(UploadToContainerOptionsBuilder::new().path(path).build()),
+            bollard::body_full(tar),
         );
         async move { fut.await.map_err(|e| e.to_string()) }
     }
@@ -145,9 +146,11 @@ impl RecreateEngine for Docker {
         let fut = Docker::download_from_container(
             self,
             name,
-            Some(bollard::container::DownloadFromContainerOptions {
-                path: path.to_string(),
-            }),
+            Some(
+                DownloadFromContainerOptionsBuilder::new()
+                    .path(path)
+                    .build(),
+            ),
         );
         async move {
             use futures::StreamExt;

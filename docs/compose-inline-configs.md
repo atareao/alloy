@@ -98,7 +98,7 @@ descrito en el despliegue. Un label realmente obsoleto (path inexistente incluso
 tras el remapeo) se corrige redeployando el stack (reescribe los labels) o con
 el cache ya sembrado.
 
-**Parseo y merge:** `serde_yaml`; sólo configs top-level con `content:` inline
+**Parseo y merge:** `serde_yaml` (alias Cargo de `serde_yaml_ng` 0.10, fork mantenido de la `serde_yaml` 0.9 deprecada); sólo configs top-level con `content:` inline
 (`file:`/`external: true` se ignoran — limitación documentada). Precedencia de
 ficheros: primero se lee el `resolved.file` autodetectado y después, en orden,
 las entradas de `config_files` que existan; las entradas inexistentes se
