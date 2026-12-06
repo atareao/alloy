@@ -1,4 +1,4 @@
-# ci-node-24
+> **Sustituido por [ci-node-26.md](./ci-node-26.md)** — Node 24 pasó a mantenimiento el 2026-10-20.
 
 ## Qué es
 
