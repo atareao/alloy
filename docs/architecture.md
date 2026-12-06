@@ -152,7 +152,7 @@ Cada uno usa `BroadcastStream` wrapping un `broadcast::Receiver`. La autenticaci
 
 #### 6. Docker API via Bollard
 
-Conecta via socket local (`Docker::connect_with_local_defaults`) o `DOCKER_HOST` env var. Key operations:
+Conecta via socket local (`Docker::connect_with_local_defaults`) o `DOCKER_HOST` env var. Al arrancar se negocia la versión de la API con el daemon (`negotiate_version`): bollard 0.22 usa 1.57 por defecto y hay daemons que solo exponen 1.52 (p. ej. Docker 29.1.3 de `co1`). Si la negociación falla, el arranque aborta con exit 1. Key operations:
 
 - `list_containers` — polling para estado
 - `inspect_container` — inspección detallada
