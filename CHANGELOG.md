@@ -1,4 +1,13 @@
 # Changelog
+## [0.35.1] - 2026-12-06
+
+### Bug Fixes
+
+- *(backend)* Negocia la versión de la API de Docker al arrancar (#290)
+
+### Documentation
+
+- *(openspec)* Archiva docker-api-version-negotiation (#291)
 ## [0.35.0] - 2026-12-06
 
 ### Bug Fixes
@@ -21,6 +30,7 @@
 ### Miscellaneous Tasks
 
 - *(clippy)* Lintea también los targets de test (--all-targets) (#273)
+- Release v0.35.0
 
 ### Other
 
