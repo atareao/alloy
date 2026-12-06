@@ -7,6 +7,7 @@ mod auth;
 mod config;
 mod containers;
 mod db;
+mod docker_client;
 mod events;
 mod models;
 mod notifications;
@@ -248,17 +249,18 @@ async fn main() {
         }
     }
 
-    // Docker connection
-    let docker = if let Ok(host) = std::env::var("DOCKER_HOST") {
-        tracing::info!("🔌 Conectando a Docker vía DOCKER_HOST: {}", host);
-        if let Some(path) = host.strip_prefix("unix://") {
-            bollard::Docker::connect_with_socket(path, 120, bollard::API_DEFAULT_VERSION)
-        } else {
-            bollard::Docker::connect_with_http(&host, 120, bollard::API_DEFAULT_VERSION)
+    // Docker connection: negociar la versión de la API con el daemon antes de
+    // usarlo (bollard 0.22 fija 1.57 y hay daemons que solo exponen 1.52).
+    let docker_host = docker_client::normalize_host(std::env::var("DOCKER_HOST").ok());
+    if let Some(host) = docker_host.as_deref() {
+        tracing::info!("🔌 Conectando a Docker vía DOCKER_HOST: {host}");
+    }
+    let docker = match docker_client::connect_docker(docker_host).await {
+        Ok(docker) => docker,
+        Err(e) => {
+            tracing::error!("❌ No se pudo negociar la versión de la API de Docker: {e}");
+            std::process::exit(1);
         }
-        .expect("Failed Docker via DOCKER_HOST")
-    } else {
-        bollard::Docker::connect_with_local_defaults().expect("Failed Docker")
     };
 
     // Diagnóstico de arranque (change compose-configs-diagnostic): un único
