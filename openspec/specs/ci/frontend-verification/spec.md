@@ -65,16 +65,16 @@ de declararla por duplicado.
 
 #### Scenario: Versión de Node de una única fuente
 
-- **Given** el campo `engines.node` de `frontend/package.json` que resuelve al major 24
+- **Given** el campo `engines.node` de `frontend/package.json` que resuelve al major 26
 - **When** el job de frontend configura Node
-- **Then** instala una versión que satisface ese rango (major 24)
+- **Then** instala una versión que satisface ese rango (major 26)
 - **And** el workflow no declara una `node-version` literal
 
 #### Scenario: Node alineado con el Dockerfile
 
-- **Given** que el `Dockerfile` construye el frontend sobre `node:24-alpine`
+- **Given** que el `Dockerfile` construye el frontend sobre `node:26-alpine`
 - **When** el job de frontend configura Node
-- **Then** usa la versión mayor 24
+- **Then** usa la versión mayor 26
 
 #### Scenario: Deriva entre el Dockerfile y engines.node
 

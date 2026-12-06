@@ -271,7 +271,7 @@ async fn main() {
     // pocos paths por contenedor: coste pequeño. Si la flota crece, moverlo a
     // `tokio::task::spawn_blocking` para no bloquear el runtime.
     let compose_labels: Vec<HashMap<String, String>> = match docker
-        .list_containers(Some(bollard::container::ListContainersOptions::<String> {
+        .list_containers(Some(bollard::query_parameters::ListContainersOptions {
             all: false,
             ..Default::default()
         }))
@@ -334,7 +334,7 @@ async fn main() {
         // 2. Contenedores presentes en el daemon. Se listan TODOS (`all: true`)
         // porque un contenedor `failed-stopped` está parado pero sigue existiendo.
         let present: HashSet<String> = match docker
-            .list_containers(Some(bollard::container::ListContainersOptions::<String> {
+            .list_containers(Some(bollard::query_parameters::ListContainersOptions {
                 all: true,
                 ..Default::default()
             }))

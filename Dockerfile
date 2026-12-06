@@ -3,12 +3,11 @@
 # ═══════════════════════════════════════════════════════════════
 FROM docker.io/library/rust:alpine3.23 AS backend-builder
 
+# TLS con rustls + aws-lc-rs (aws-lc-sys compila C con `cc` y trae bindings pregenerados
+# para *-unknown-linux-musl): no se enlaza OpenSSL, así que no hacen falta sus paquetes.
 RUN apk add --no-cache --update \
     build-base \
-    musl-dev \
-    pkgconfig \
-    openssl-dev \
-    openssl-libs-static
+    musl-dev
 
 WORKDIR /build
 
@@ -27,7 +26,7 @@ RUN touch src/main.rs && \
 # ═══════════════════════════════════════════════════════════════
 # Stage 2: Frontend (pnpm)
 # ═══════════════════════════════════════════════════════════════
-FROM docker.io/library/node:24-alpine AS frontend-builder
+FROM docker.io/library/node:26-alpine AS frontend-builder
 
 WORKDIR /build
 

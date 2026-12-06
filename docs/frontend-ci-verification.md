@@ -45,7 +45,7 @@ producción:
 | Qué | Dónde | Valor |
 |---|---|---|
 | Versión de pnpm | `frontend/package.json` → `packageManager` | `pnpm@11.21.0` |
-| Versión de Node | `frontend/package.json` → `engines.node` | `^24` (= `node:24-alpine` del `Dockerfile`) |
+| Versión de Node | `frontend/package.json` → `engines.node` | `^26.14` (= `node:26-alpine` del `Dockerfile`) |
 
 El workflow **no** declara la versión de pnpm: `pnpm/action-setup@v5` la resuelve desde
 `packageManager` (con `package_json_file: frontend/package.json`, porque el manifest no está en la
@@ -59,6 +59,9 @@ variable) o si deja de derivarla de `packageManager`.
 Tampoco declara la versión de Node: `actions/setup-node@v5` la lee con
 `node-version-file: frontend/package.json` (`engines.node`). El tag del `Dockerfile` sigue siendo
 una declaración aparte, y un guard en CI (`Check Node version consistency`) falla si divergen.
+
+Hoy ambos lados declaran el major **26** (Node 26 «Lithium», LTS desde 2026-10-28; Node 24
+pasó a mantenimiento el 2026-10-20). Detalle en [`ci-node-26.md`](./ci-node-26.md).
 
 ## Cómo habilitar / desplegar
 
@@ -81,8 +84,9 @@ cd frontend && pnpm install --frozen-lockfile \
 - **`pnpm/action-setup@v5` sin `version`** (D2): el pin vive solo en `packageManager`, que es
   justo el campo que introdujo `pnpm-single-package-manager`. Declarar la versión en el workflow
   la duplicaría.
-- **Node 24** (D3, revisado en `ci-node-24`): LTS vigente, con `engines.node` como fuente única
-  y un guard que la mantiene alineada con el `Dockerfile`.
+- **Node 26** (D3, revisado en `ci-node-24` y actualizado en `node-26`): LTS vigente desde
+  2026-10-28, con `engines.node` como fuente única y un guard que la mantiene alineada con el
+  `Dockerfile`.
 - **Sin `pnpm audit`**: depende de la base de avisos en red; bloquearía PRs por un advisory nuevo
   ajeno al cambio. La higiene de dependencias la cubren Dependabot y
   `security/dependency-hygiene`.
@@ -97,6 +101,9 @@ cd frontend && pnpm install --frozen-lockfile \
 - ~~**Node 23 está EOL** ... unificar en la LTS vigente con una fuente única de verdad.~~
   **Resuelto** en `ci-node-24`: `engines.node: ^24` como fuente única, `node-version-file` en CI,
   `node:24-alpine` en el `Dockerfile` y guard de consistencia. Ver `docs/ci-node-24.md`.
+- ~~**Node 24 entra en mantenimiento (2026-10-20).**~~ **Resuelto** en `node-26`:
+  `engines.node: ^26.14`, `@types/node ^26.6.11`, `node:26-alpine` en el `Dockerfile`. Ver
+  `docs/ci-node-26.md`.
 - **`release-prepare.yml` falla en `main`** (`gh run list` lo muestra en rojo). No lo introduce
   este cambio y no se ha investigado.
 - **Tests de integración de `containers`**: dependen de un socket Podman y de contenedores
