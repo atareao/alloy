@@ -25,6 +25,6 @@
 
 ## Verificación final
 
-- [ ] CI verde (`test`, `frontend`, `docker-build`).
-- [ ] Commits gitmoji, PR a `develop`.
-- [ ] `openspec archive pwa-icons-maskable --yes` y comprobar limpieza del change dir.
+- [x] CI verde (`test`, `frontend`, `docker-build`).
+- [x] Commits gitmoji, PR a `develop`.
+- [x] `openspec archive pwa-icons-maskable --yes` y comprobar limpieza del change dir.
