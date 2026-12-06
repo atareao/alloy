@@ -69,4 +69,30 @@ describe("assets de marca", () => {
 
     expect(htmlThemeColor?.toLowerCase()).toBe(manifest.theme_color?.toLowerCase());
   });
+
+  it("declara un maskable de 512 junto al icono 'any'", () => {
+    const icons = (JSON.parse(manifestRaw) as {
+      icons?: Array<{ src: string; sizes?: string; purpose?: string }>;
+    }).icons ?? [];
+    const icons512 = icons.filter((icon) => icon.sizes === "512x512");
+    const anyIcon = icons512.filter((icon) => icon.purpose === "any");
+    const maskable = icons512.filter((icon) => icon.purpose === "maskable");
+
+    expect(anyIcon).toHaveLength(1);
+    expect(maskable).toHaveLength(1);
+    expect(maskable[0].src).toBe("/icon-512-maskable.png");
+    expect(presentFiles.has(basename(maskable[0].src))).toBe(true);
+  });
+
+  it("no combina propósitos en una sola entrada", () => {
+    const icons = (JSON.parse(manifestRaw) as {
+      icons?: Array<{ purpose?: string }>;
+    }).icons ?? [];
+    const combined = icons.filter((icon) => (icon.purpose ?? "").trim().includes(" "));
+
+    expect(
+      combined,
+      `purpose combinado en: ${combined.map((icon) => icon.purpose).join(", ")}`,
+    ).toEqual([]);
+  });
 });
