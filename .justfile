@@ -6,7 +6,7 @@
 # ═══════════════════════════════════════════════════════════════
 
 check:
-    cd backend && cargo fmt -- --check && cargo clippy --locked -- -D warnings
+    cd backend && cargo fmt -- --check && cargo clippy --all-targets --locked -- -D warnings
 
 # Verifica la identidad del contenedor y la propagación de grupos (--group-add)
 verify-image:
