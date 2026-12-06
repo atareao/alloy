@@ -19,5 +19,5 @@
   - [x] `rust-version = "1.85"` en `backend/Cargo.toml`.
   - [x] `dependency_hygiene.rs` endurecido (solo sección `[dependencies]`; lock tolera transitivas).
   - [x] `PLAN.md` restaurado (nunca sobreescribir un plan versionado); detalle bollard movido a `plans/PLAN-046.md`.
-- [ ] Commits gitmoji (`🔧 chore(deps): …`) y PR a `develop` (este repo usa `develop`, no `development`).
+- [x] Commits gitmoji en `feature/deps-rust-2026-12` y PR #270 a `develop`.
 - [ ] Archivar change con `openspec archive deps-rust-2026-12 --yes`.
