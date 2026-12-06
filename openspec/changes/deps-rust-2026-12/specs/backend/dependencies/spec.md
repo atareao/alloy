@@ -1,0 +1,76 @@
+# backend/dependencies Specification
+
+## Purpose
+Mantener el parseo YAML del backend (`config.yaml` de alloy y `configs:` inline de los stacks compose) sobre una implementación **mantenida**, preservando exactamente la semántica de deserialización y los mensajes de error observables.
+
+## ADDED Requirements
+
+### Requirement: El parseo YAML MUST usar una implementación mantenida e import-compatible
+
+`backend/Cargo.toml` MUST declarar la dependencia YAML como `serde_yaml = { package = "serde_yaml_ng", version = "0.10" }`.
+Ningún módulo de `backend/src/` MUST cambiar sus rutas de import (`serde_yaml::...`).
+
+#### Scenario: Build sin churn de imports
+
+- **Given** el `Cargo.toml` con el rename a `serde_yaml_ng`
+- **When** se ejecuta `cargo build --locked`
+- **Then** compila sin modificar ningún `use serde_yaml::...` existente
+- **And** `Cargo.lock` contiene `serde_yaml_ng` y no `serde_yaml` como crate raíz
+
+### Requirement: Los `configs:` inline de compose MUST parsearse igual
+
+El parseo de los `configs:` top-level con `content:` inline MUST producir el mismo `BTreeMap<String, serde_yaml::Value>` y los mismos `ServiceConfigEntry` que con `serde_yaml` 0.9, incluyendo `mode` octal, `uid`/`gid` como string o número, y entradas en forma de string simple.
+
+#### Scenario: Config inline con mapping y mode octal
+
+- **Given** un `compose.yaml` con `configs: { vector_config: { content: "a: 1", mode: 0440 } }`
+- **When** se ejecuta `parse_stack_configs`
+- **Then** se obtiene una entrada con contenido `"a: 1"` y modo `0o440`
+
+#### Scenario: YAML malformado falla como Parse
+
+- **Given** un `compose.yaml` con YAML inválido en la sección `configs:`
+- **When** se ejecuta `parse_stack_configs`
+- **Then** devuelve `ComposeConfigsError::Parse` con el mensaje del parser YAML
+
+### Requirement: `config.yaml` MUST leerse sin cambios
+
+La carga de configuración desde `config.yaml` MUST mantener el comportamiento actual: fichero ausente → valores por defecto; YAML inválido → valores por defecto (best-effort).
+
+#### Scenario: config.yaml válido
+
+- **Given** un `config.yaml` con `port: 8080`
+- **When** se carga la configuración
+- **Then** `Config.port == 8080`
+
+### Requirement: La suite MUST quedar verde sin cambios de comportamiento
+
+`cargo test` MUST pasar los 751 tests existentes (incluidos los 54 de `updates/compose_configs.rs` y 11 de `config.rs`) y `just check` MUST quedar limpio.
+
+#### Scenario: Suite completa tras la migración
+
+- **Given** la dependencia migrada
+- **When** se ejecuta `cargo test` y `just check`
+- **Then** todos los tests pasan y no hay warnings de clippy
+
+## ADDED Requirements
+
+### Requirement: La migración de bollard MUST preservar el spec-copy de `recreate_container`
+
+`recreate_container` MUST seguir creando el contenedor nuevo con la misma imagen, `env`, `cmd`, `labels`, `host_config` y configuración de red que el contenedor inspeccionado, aunque `bollard` 0.22 haya sustituido `container::Config<T>` por `models::ContainerCreateBody`. La conversión MUST estar cubierta por un test que corra en CI (no `#[ignore]`).
+
+#### Scenario: Recreate de un contenedor preserva el create body
+
+- **Given** un contenedor con `image`, `env`, `cmd`, `labels`, `host_config` (restart policy, log config) y una red en `network_settings.networks`
+- **When** se ejecuta `recreate_container`
+- **Then** el `ContainerCreateBody` enviado al daemon conserva todos esos campos y `networking_config.endpoints_config` apunta a la misma red
+
+### Requirement: Los listados MUST registrar los fallos en vez de silenciarlos
+
+Los estados de contenedor son enums cerrados en `bollard` 0.22; un valor desconocido emitido por un daemon MUST NOT traducirse en una lista vacía sin rastro. Los call-sites de listado MUST registrar el error con `tracing::warn!` (operación + error) antes de degradar a lista vacía.
+
+#### Scenario: Estado desconocido en el daemon
+
+- **Given** que la deserialización de un `ContainerSummary` falla
+- **When** se listan contenedores para la UI o el scheduler
+- **Then** se emite un `tracing::warn!` con el error y la operación degrada a lista vacía, sin panickear
