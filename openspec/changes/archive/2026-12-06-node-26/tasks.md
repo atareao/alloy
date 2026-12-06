@@ -27,6 +27,6 @@
 
 ## Verificación final
 
-- [ ] CI: jobs `test`, `frontend` y `docker-build` (musl) verdes en la PR.
-- [ ] Commits gitmoji (`⬆️ deps(node): …` + `📝 docs(node): …`), PR a `develop`.
-- [ ] `openspec archive node-26 --yes` y comprobar que `openspec/changes/node-26/` desaparece.
+- [x] CI: jobs `test`, `frontend` y `docker-build` (musl) verdes en la PR.
+- [x] Commits gitmoji (`⬆️ deps(node): …` + `📝 docs(node): …`), PR a `develop`.
+- [x] `openspec archive node-26 --yes` y comprobar que `openspec/changes/node-26/` desaparece.
