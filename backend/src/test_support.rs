@@ -23,7 +23,7 @@ use tokio::task::JoinHandle;
 use crate::config::Config;
 use crate::db::DbPool;
 use crate::models::{BatchProgress, Settings, UpdateHistoryEntry};
-use crate::state::{AppState, JwtValidator, RolledBackGuard, TerminalFailed};
+use crate::state::{AppState, JwtValidator, RolledBackGuard, SessionKeys, TerminalFailed};
 
 /// Socket del sistema (podman instalado a nivel root).
 const SYSTEM_SOCKET: &str = "/run/podman/podman.sock";
@@ -386,9 +386,11 @@ pub async fn assert_update_history_lock_free_while_db_pool_saturated<H>(
 pub fn test_app_state(config: Config, db: DbPool) -> AppState {
     let docker = Docker::connect_with_http("http://127.0.0.1:1", 120, API_DEFAULT_VERSION)
         .expect("cliente Docker lazy para tests");
+    let session_keys = Arc::new(SessionKeys::from_config(&config));
     AppState {
         docker,
         config,
+        session_keys,
         tx: broadcast::channel(8).0,
         oidc_states: Arc::new(Mutex::new(HashMap::new())),
         oidc_metadata: None,

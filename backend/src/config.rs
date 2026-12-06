@@ -105,6 +105,23 @@ impl Config {
             .as_deref()
             .expect("OIDC_REDIRECT_URL is required")
     }
+
+    /// Nombres de los ajustes OIDC obligatorios ausentes o en blanco, en orden fijo.
+    /// Un valor `None`, vacío o solo espacios cuenta como ausente.
+    pub fn missing_required_oidc(&self) -> Vec<&'static str> {
+        [
+            ("OIDC_ISSUER_URL", &self.oidc_issuer_url),
+            ("OIDC_CLIENT_ID", &self.oidc_client_id),
+            ("OIDC_CLIENT_SECRET", &self.oidc_client_secret),
+            ("OIDC_REDIRECT_URL", &self.oidc_redirect_url),
+        ]
+        .into_iter()
+        .filter_map(|(name, value)| match value {
+            Some(v) if !v.trim().is_empty() => None,
+            _ => Some(name),
+        })
+        .collect()
+    }
     pub fn session_idle_timeout_minutes(&self) -> u64 {
         self.session_idle_timeout_minutes.unwrap_or(30)
     }
@@ -724,5 +741,68 @@ port: 8080
         })
         .await;
         assert_eq!(value["telegram_configured"].as_bool(), Some(false));
+    }
+
+    #[test]
+    fn missing_required_oidc_detects_blank_secret() {
+        let cfg = Config {
+            oidc_issuer_url: Some("x".into()),
+            oidc_client_id: Some("x".into()),
+            oidc_client_secret: Some(String::new()),
+            oidc_redirect_url: Some("x".into()),
+            ..Default::default()
+        };
+        assert_eq!(cfg.missing_required_oidc(), vec!["OIDC_CLIENT_SECRET"]);
+    }
+
+    #[test]
+    fn missing_required_oidc_detects_whitespace_secret() {
+        let cfg = Config {
+            oidc_issuer_url: Some("x".into()),
+            oidc_client_id: Some("x".into()),
+            oidc_client_secret: Some("   ".to_string()),
+            oidc_redirect_url: Some("x".into()),
+            ..Default::default()
+        };
+        assert_eq!(cfg.missing_required_oidc(), vec!["OIDC_CLIENT_SECRET"]);
+    }
+
+    #[test]
+    fn missing_required_oidc_empty_when_all_present() {
+        let cfg = Config {
+            oidc_issuer_url: Some("x".into()),
+            oidc_client_id: Some("x".into()),
+            oidc_client_secret: Some("x".into()),
+            oidc_redirect_url: Some("x".into()),
+            ..Default::default()
+        };
+        assert!(cfg.missing_required_oidc().is_empty());
+    }
+
+    #[test]
+    fn missing_required_oidc_lists_all_in_order() {
+        let cfg = Config::default();
+        assert_eq!(
+            cfg.missing_required_oidc(),
+            vec![
+                "OIDC_ISSUER_URL",
+                "OIDC_CLIENT_ID",
+                "OIDC_CLIENT_SECRET",
+                "OIDC_REDIRECT_URL"
+            ]
+        );
+    }
+
+    #[test]
+    fn missing_required_oidc_does_not_normalize() {
+        let cfg = Config {
+            oidc_issuer_url: Some("x".into()),
+            oidc_client_id: Some("x".into()),
+            oidc_client_secret: Some(" secreto ".to_string()),
+            oidc_redirect_url: Some("x".into()),
+            ..Default::default()
+        };
+        assert!(cfg.missing_required_oidc().is_empty());
+        assert_eq!(cfg.oidc_client_secret(), " secreto ");
     }
 }

@@ -1,5 +1,15 @@
 # Changelog
-## [0.34.8] - 2026-12-05
+## [0.34.9] - 2026-12-06
+
+### Fixed
+
+- *(config)* Fail-fast arranque si `OIDC_CLIENT_SECRET` está vacío o solo espacios (#260)
+
+### Changed
+
+- *(auth)* Claves HMAC cacheadas en `AppState` vía `Arc<SessionKeys>`, único punto `from_secret` (#261)
+- *(auth)* Restas saturantes en expiración de sesión: timestamp futuro → 0 transcurrido, sin panic (#262)
+
 
 ### Other
 
