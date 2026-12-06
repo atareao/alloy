@@ -1,7 +1,7 @@
 # updates Specification
 
 ## Purpose
-TBD - created by archiving change update-history-retention. Update Purpose after archive.
+Capability agregada del módulo `updates`: el comportamiento de Alloy frente a imágenes nuevas en los registries. Cubre el histórico de actualizaciones (`update_history`) y su retención configurable, la poda automática y manual, y las garantías de la recreación de contenedores —restaurar el backup ante cualquier fallo posterior al rename y tratar como idempotente la parada de un contenedor ya parado. Las sub-capabilities `updates/compose-inline-configs` y `updates/remote-digest-resolve` detallan la materialización de configs inline y la resolución de digests remotos.
 
 ## Requirements
 

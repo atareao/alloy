@@ -1,7 +1,7 @@
 # updates/remote-digest-resolve Specification
 
 ## Purpose
-TBD - created by archiving change issue-225. Update Purpose after archive.
+Especifica la resolución de digests remotos durante el chequeo de actualizaciones: progreso inicial antes de procesar contenedores, listado y concurrencia acotados, plazo global y reintentos de token ajustados a ese plazo, además de las credenciales por registry host usadas para intercambiar tokens y leer manifiestos autenticados. Existe para que un registry lento o una credencial caducada no bloqueen ni tumben el chequeo completo de la flota.
 
 ## Requirements
 

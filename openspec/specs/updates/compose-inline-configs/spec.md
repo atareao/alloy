@@ -1,7 +1,7 @@
 # updates/compose-inline-configs Specification
 
 ## Purpose
-TBD - created by archiving change compose-inline-configs. Update Purpose after archive.
+Define cómo la recreación de un contenedor conserva los ficheros que Docker Compose inyecta desde el propio YAML (`configs`/`secrets` inline) cuando el contenedor se reemplaza: qué contenido se usa, de dónde salen los targets, cómo se interpolan las variables y qué ocurre si el stack no es resoluble. Existe porque el rootfs del contenedor nuevo está vacío y sin esta materialización la recreación perdería configuración que el compose no vuelve a escribir.
 
 ## Requirements
 
