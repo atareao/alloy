@@ -3,7 +3,7 @@
 **Issue:** #278
 **Rama:** `feature/pwa-icons` (desde `develop`, con #277 mergeado)
 **OpenSpec change:** `openspec/changes/pwa-icons/` (nueva capability `frontend/brand-assets`)
-**Estado:** propuesto — pendiente de aprobación del spec y de la ejecución TDD
+**Estado:** completado — merge `19167c8` (#279) y change archivado como `2026-12-06-pwa-icons`
 
 > Numeración: `PLAN-047` está reservado por el handoff para la higiene de planes (mover el `PLAN.md`
 > de la raíz a `plans/PLAN-047-ARCHIVED.md`), por eso este plan usa `049`.
