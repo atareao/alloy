@@ -26,7 +26,7 @@ RUN touch src/main.rs && \
 # ═══════════════════════════════════════════════════════════════
 # Stage 2: Frontend (pnpm)
 # ═══════════════════════════════════════════════════════════════
-FROM docker.io/library/node:24-alpine AS frontend-builder
+FROM docker.io/library/node:26-alpine AS frontend-builder
 
 WORKDIR /build
 
