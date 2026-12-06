@@ -147,6 +147,7 @@ Cada uno usa `BroadcastStream` wrapping un `broadcast::Receiver`. La autenticaci
 - **Auth code flow**: `GET /api/auth/login` → redirect al provider → callback → sesión vía cookie firmada
 - **Auth middleware**: chequea cookie `session=...` (firmada con `oidc_client_secret`) o `Authorization: Bearer ...` para sesión. Para SSE, `GET /api/auth/sse-token` emite un ticket efímero (60 s, `purpose=sse`) que se acepta **solo** como `?token=` en `GET /api/stream`; el JWT de sesión por query se rechaza.
 - **Claves HMAC cacheadas**: `SessionKeys` (encoding/decoding) se construye una vez desde la config al arrancar y vive en `AppState`; `auth.rs` solo construye claves desde secreto en `hmac_encoding_key`/`hmac_decoding_key` (vacío o solo espacios → `None`, lo que mantiene el fail-closed 500/401)
+- **Expiración saturante**: los tiempos transcurridos/remanentes de sesión usan `saturating_sub`, de modo que un token con `iat`/`last_active` en el futuro (reloj desajustado) se trata como «0 transcurrido» en vez de desbordar el proceso
 - **JwtValidator** en `state.rs`: estilo PocketID/oxinbox, con `fetch_jwks()` al startup y auto-fetch en primer uso
 
 #### 6. Docker API via Bollard

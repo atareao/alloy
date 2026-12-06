@@ -251,8 +251,10 @@ async fn auth_me(
             )));
         }
 
-        let idle_remaining = (idle_timeout_secs as usize).saturating_sub(now - claims.last_active);
-        let session_remaining = (max_duration_secs as usize).saturating_sub(now - claims.iat);
+        let idle_remaining =
+            (idle_timeout_secs as usize).saturating_sub(now.saturating_sub(claims.last_active));
+        let session_remaining =
+            (max_duration_secs as usize).saturating_sub(now.saturating_sub(claims.iat));
         Ok(json!({
             "authenticated": true,
             "user": {
@@ -626,7 +628,8 @@ pub async fn auth_middleware(
     let now = Utc::now().timestamp() as usize;
     let sliding_threshold = (idle_timeout_secs as usize) / 2;
     if now.saturating_sub(claims.last_active) > sliding_threshold {
-        let remaining_secs = (max_duration_secs as i64).saturating_sub((now - claims.iat) as i64);
+        let remaining_secs =
+            (max_duration_secs as i64).saturating_sub(now.saturating_sub(claims.iat) as i64);
         // Defensivo: el middleware valida antes y con secreto vacío responde 401.
         let key = session_keys.encoding.as_ref().ok_or_else(|| {
             (StatusCode::INTERNAL_SERVER_ERROR, "Session refresh failed").into_response()
@@ -1201,6 +1204,63 @@ mod tests {
         assert_eq!(resp["user"]["sub"], "user");
         assert!(resp["session"]["idle_remaining_secs"].as_u64().unwrap() > 0);
         assert!(resp["session"]["session_remaining_secs"].as_u64().unwrap() > 0);
+    }
+
+    /// RED (saturating-expiry #262): un token con `iat`/`last_active` en el
+    /// futuro NO debe provocar underflow (panic) al calcular los restantes.
+    /// Hoy la resta entre `now` y `claims.last_active` (usize) underflowa en builds
+    /// debug → `attempt to subtract with overflow`.
+    #[tokio::test]
+    async fn test_auth_me_future_timestamps_does_not_panic() {
+        let secret = "test_secret";
+        let now = Utc::now().timestamp() as usize;
+        let claims = SessionClaims {
+            sub: "user".into(),
+            name: "U".into(),
+            email: "u@u.com".into(),
+            iat: now + 600,         // 10 minutes in the future
+            last_active: now + 600, // 10 minutes in the future
+            exp: now + 600,         // 10 minutes in the future
+            purpose: None,
+        };
+        let token = encode(
+            &Header::default(),
+            &claims,
+            &EncodingKey::from_secret(secret.as_ref()).expect("test key"),
+        )
+        .expect("should create token");
+
+        let config = Config {
+            oidc_client_secret: Some(secret.to_string()),
+            session_idle_timeout_minutes: Some(30),
+            session_max_duration_hours: Some(24),
+            ..Default::default()
+        };
+        let state = crate::test_support::test_app_state(config, crate::db::test_pool());
+
+        let app = Router::new()
+            .route("/api/auth/me", get(auth_me))
+            .with_state(state);
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/auth/me")
+                    .header("cookie", format!("session={}", token))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["authenticated"], true);
+        assert!(json["session"]["idle_remaining_secs"].as_u64().unwrap() > 0);
+        assert!(json["session"]["session_remaining_secs"].as_u64().unwrap() > 0);
     }
 
     #[test]
@@ -1814,6 +1874,82 @@ mod tests {
             "Non-SSE response should contain Set-Cookie header, but it did not"
         );
         assert_eq!(response.headers()["content-type"], "application/json");
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    // ── Future timestamps: no sliding refresh ────────────────
+    //
+    // Scenario: "Timestamps futuros no disparan el refresco deslizante".
+    // Con `last_active` en el futuro, `now.saturating_sub(last_active) == 0`
+    // no supera el umbral, así que el middleware NO debe refrescar la cookie.
+
+    #[tokio::test]
+    async fn test_middleware_future_timestamps_no_sliding_refresh() {
+        let idle_timeout_minutes = 1u64;
+        let secret = "test_future_secret_12345";
+        let config = crate::config::Config {
+            session_idle_timeout_minutes: Some(idle_timeout_minutes),
+            session_max_duration_hours: Some(24),
+            ..Default::default()
+        };
+
+        // `iat`, `last_active` y `exp` diez minutos en el futuro.
+        let future = Utc::now().timestamp() as usize + 600;
+        let claims = SessionClaims {
+            sub: "future_test_user".into(),
+            name: "Future Test".into(),
+            email: "future@test.com".into(),
+            iat: future,
+            last_active: future,
+            exp: future,
+            purpose: None,
+        };
+        let token = encode(
+            &Header::default(),
+            &claims,
+            &EncodingKey::from_secret(secret.as_ref()).expect("test key"),
+        )
+        .expect("should create session token");
+
+        let session_keys = Arc::new(SessionKeys {
+            encoding: hmac_encoding_key(secret),
+            decoding: hmac_decoding_key(secret),
+        });
+        let config_clone = config.clone();
+
+        let app = Router::new()
+            .route("/api/containers", axum::routing::get(json_handler))
+            .layer(axum::middleware::from_fn(
+                move |headers: HeaderMap,
+                      mut req: axum::extract::Request,
+                      next: middleware::Next| {
+                    let s = session_keys.clone();
+                    let c = config_clone.clone();
+                    async move {
+                        req.extensions_mut().insert(s);
+                        req.extensions_mut().insert(c);
+                        auth_middleware(headers, req, next).await
+                    }
+                },
+            ));
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/containers")
+                    .header("cookie", format!("session={}", token))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        // No se refresca la cookie: `now.saturating_sub(last_active) == 0`
+        // no supera el umbral deslizante.
+        assert!(
+            !response.headers().contains_key(header::SET_COOKIE),
+            "Future timestamps should not trigger a sliding refresh (no Set-Cookie), but it did"
+        );
         assert_eq!(response.status(), StatusCode::OK);
     }
 
