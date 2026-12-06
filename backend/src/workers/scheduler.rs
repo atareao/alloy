@@ -1,5 +1,5 @@
 use bollard::{
-    container::{InspectContainerOptions, ListContainersOptions},
+    query_parameters::{InspectContainerOptions, ListContainersOptions},
     Docker,
 };
 use chrono::Timelike;
@@ -73,14 +73,23 @@ pub async fn update_check_worker(
             cron
         );
 
-        // 1. Obtener todos los contenedores
-        let containers = docker
-            .list_containers(Some(ListContainersOptions::<String> {
+        // 1. Obtener todos los contenedores. Un fallo se registra con contexto
+        // y se degrada a lista vacía (visible en logs, no silencioso).
+        let containers = match docker
+            .list_containers(Some(ListContainersOptions {
                 all: true,
                 ..Default::default()
             }))
             .await
-            .unwrap_or_default();
+        {
+            Ok(list) => list,
+            Err(e) => {
+                tracing::warn!(
+                    "update_check: list_containers falló: {e}; se omite este ciclo (lista vacía)"
+                );
+                Vec::new()
+            }
+        };
 
         // Pre-resolve: bare digest images (sha256:...) only carry the digest
         // in `image`; inspect each container to recover the real image ref.

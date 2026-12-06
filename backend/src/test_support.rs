@@ -4,12 +4,11 @@
 //! resolución del socket del daemon de contenedores para que ningún módulo de test
 //! duplique la lógica ni asuma un UID concreto.
 
-use bollard::container::{
-    Config as ContainerConfig, CreateContainerOptions, ListContainersOptions,
+use bollard::models::{ContainerCreateBody, HostConfig, PortBinding};
+use bollard::query_parameters::{
+    CreateContainerOptionsBuilder, CreateImageOptionsBuilder, ListContainersOptions,
     RemoveContainerOptions, StartContainerOptions,
 };
-use bollard::image::CreateImageOptions;
-use bollard::models::{HostConfig, PortBinding};
 use bollard::{Docker, API_DEFAULT_VERSION};
 use futures::StreamExt;
 use std::collections::{HashMap, HashSet};
@@ -113,14 +112,22 @@ pub fn fixture_name(prefix: &str) -> String {
 pub async fn ensure_fixture_image(docker: &bollard::Docker) {
     FIXTURE_IMAGE_READY
         .get_or_init(|| async {
-            if docker.inspect_image(FIXTURE_IMAGE).await.is_ok() {
+            if docker
+                .inspect_image(
+                    FIXTURE_IMAGE,
+                    None::<bollard::query_parameters::InspectImageOptions>,
+                )
+                .await
+                .is_ok()
+            {
                 return;
             }
             let mut stream = docker.create_image(
-                Some(CreateImageOptions {
-                    from_image: FIXTURE_IMAGE,
-                    ..Default::default()
-                }),
+                Some(
+                    CreateImageOptionsBuilder::new()
+                        .from_image(FIXTURE_IMAGE)
+                        .build(),
+                ),
                 None,
                 None,
             );
@@ -147,8 +154,7 @@ impl FixtureContainer {
         ensure_fixture_image(&docker).await;
         let name = fixture_name(prefix);
 
-        let mut exposed_ports: HashMap<String, HashMap<(), ()>> = HashMap::new();
-        exposed_ports.insert("80/tcp".to_string(), HashMap::new());
+        let exposed_ports: Vec<String> = vec!["80/tcp".to_string()];
         let mut port_bindings: HashMap<String, Option<Vec<PortBinding>>> = HashMap::new();
         port_bindings.insert(
             "80/tcp".to_string(),
@@ -158,7 +164,7 @@ impl FixtureContainer {
             }]),
         );
 
-        let config = ContainerConfig {
+        let config = ContainerCreateBody {
             image: Some(FIXTURE_IMAGE.to_string()),
             cmd: Some(vec!["sleep".to_string(), "600".to_string()]),
             exposed_ports: Some(exposed_ports),
@@ -171,10 +177,7 @@ impl FixtureContainer {
 
         docker
             .create_container(
-                Some(CreateContainerOptions {
-                    name: name.clone(),
-                    platform: None,
-                }),
+                Some(CreateContainerOptionsBuilder::new().name(&name).build()),
                 config,
             )
             .await
@@ -188,7 +191,7 @@ impl FixtureContainer {
 
         fixture
             .docker
-            .start_container(fixture.name(), None::<StartContainerOptions<String>>)
+            .start_container(fixture.name(), None::<StartContainerOptions>)
             .await
             .unwrap_or_else(|e| {
                 panic!(
@@ -201,7 +204,7 @@ impl FixtureContainer {
         for _ in 0..50 {
             let listed = fixture
                 .docker
-                .list_containers(Some(ListContainersOptions::<String> {
+                .list_containers(Some(ListContainersOptions {
                     all: true,
                     ..Default::default()
                 }))

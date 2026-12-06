@@ -2,6 +2,8 @@
 name = "alloy"
 version = "0.34.9"
 edition = "2021"
+# `reqwest` 0.13 exige un MSRV de 1.85 (edition 2024 en su árbol de deps).
+rust-version = "1.85"
 
 [dependencies]
 axum = { version = "0.8", features = ["macros", "ws"] }
@@ -10,26 +12,26 @@ tokio-stream = { version = "0.1", features = ["sync"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
-tower-http = { version = "0.6", features = ["cors", "auth", "fs"] }
+tower-http = { version = "0.7", features = ["cors", "auth", "fs"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
-bollard = "0.18"
+bollard = "0.22"
 tar = "0.4"
 bytes = "1"
 futures = "0.3"
 jsonwebtoken = { version = "12", features = ["rust_crypto"] }
-reqwest = { version = "0.12", features = ["json"] }
-serde_yaml = "0.9"
+reqwest = { version = "0.13", features = ["json", "form"] }
+serde_yaml = { package = "serde_yaml_ng", version = "0.10" }
 chrono = { version = "0.4", features = ["serde"] }
 chrono-tz = "0.10"
 uuid = { version = "1", features = ["v4"] }
 cookie = "0.18"
-base64 = "0.22.1"
+base64 = "0.23"
 tokio-util = { version = "0.7", features = ["io"] }
 async-stream = "0.3"
-cron = "0.15"
-rusqlite = { version = "0.38", features = ["bundled"] }
-deadpool-sqlite = "0.13"
+cron = "0.17"
+rusqlite = { version = "0.43", features = ["bundled"] }
+deadpool-sqlite = "0.15"
 # Necesario para envolver el `Manager` de `deadpool-sqlite` con uno propio
 # (`PragmaManager`) que aplique los PRAGMAs de sesión por conexión (#210).
 deadpool = { version = "0.13", default-features = false, features = ["managed"] }

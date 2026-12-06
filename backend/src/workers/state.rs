@@ -1,4 +1,4 @@
-use bollard::{container::InspectContainerOptions, system::EventsOptions, Docker};
+use bollard::{query_parameters::InspectContainerOptions, Docker};
 use futures::{pin_mut, StreamExt};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -14,7 +14,7 @@ pub type CachedContainers = Arc<RwLock<Option<Vec<ContainerInfo>>>>;
 
 pub async fn docker_list_running(docker: &Docker) -> Vec<(String, String, String, Option<String>)> {
     match docker
-        .list_containers(Some(bollard::container::ListContainersOptions::<String> {
+        .list_containers(Some(bollard::query_parameters::ListContainersOptions {
             all: false,
             ..Default::default()
         }))
@@ -253,10 +253,10 @@ pub async fn state_worker(
     .await;
 
     loop {
-        let options = EventsOptions::<String> {
+        let options = bollard::query_parameters::EventsOptions {
             since: None,
             until: None,
-            filters: HashMap::new(),
+            filters: None,
         };
         let stream = docker.events(Some(options));
         pin_mut!(stream);

@@ -3,11 +3,7 @@ use axum::{
     response::Json,
 };
 use bollard::{
-    container::{
-        Config, InspectContainerOptions, ListContainersOptions, NetworkingConfig,
-        RestartContainerOptions,
-    },
-    image::PruneImagesOptions,
+    query_parameters::{InspectContainerOptions, ListContainersOptions, RestartContainerOptions},
     Docker,
 };
 use std::collections::HashMap;
@@ -255,8 +251,10 @@ pub(crate) async fn recreate_container<E: RecreateEngine>(
     let mut container_config = inspect.config.unwrap_or_default();
     container_config.image = Some(recreate_image_ref(image_full));
 
-    // Convert to bollard::container::Config and preserve host/networking config
-    let mut config: Config<String> = container_config.into();
+    // Convert to bollard::models::ContainerCreateBody and preserve host/networking config
+    let value = serde_json::to_value(&container_config).map_err(|e| e.to_string())?;
+    let mut config: bollard::models::ContainerCreateBody =
+        serde_json::from_value(value).map_err(|e| e.to_string())?;
     config.host_config = inspect.host_config.clone();
 
     // Preserve network connections (critical for compose stacks)
@@ -266,8 +264,8 @@ pub(crate) async fn recreate_container<E: RecreateEngine>(
         .and_then(|ns| ns.networks.clone())
     {
         if !networks.is_empty() {
-            config.networking_config = Some(NetworkingConfig {
-                endpoints_config: networks,
+            config.networking_config = Some(bollard::models::NetworkingConfig {
+                endpoints_config: Some(networks),
             });
         }
     }
@@ -1571,7 +1569,7 @@ async fn check_and_apply_all(
     };
     let raw_containers = match tokio::time::timeout(
         CONTAINER_FETCH_TIMEOUT,
-        docker.list_containers(Some(ListContainersOptions::<String> {
+        docker.list_containers(Some(ListContainersOptions {
             all: true,
             ..Default::default()
         })),
@@ -2667,7 +2665,9 @@ pub(crate) async fn prune_dangling_images(
 ) -> Result<ImagePruneResponse, bollard::errors::Error> {
     let mut filters = HashMap::new();
     filters.insert("dangling", vec!["true"]);
-    let opts = PruneImagesOptions { filters };
+    let opts = bollard::query_parameters::PruneImagesOptionsBuilder::new()
+        .filters(&filters)
+        .build();
     docker.prune_images(Some(opts)).await
 }
 
@@ -3434,7 +3434,7 @@ mod tests {
     use std::future::Future;
     use std::sync::Mutex as StdMutex;
 
-    use bollard::container::{CreateContainerOptions, RemoveContainerOptions};
+    use bollard::query_parameters::{CreateContainerOptionsBuilder, RemoveContainerOptions};
 
     /// Engine fake que registra la secuencia de llamadas.
     struct FakeEngine {
@@ -3450,6 +3450,8 @@ mod tests {
         downloads: StdMutex<HashMap<String, crate::updates::engine::ContainerFile>>,
         /// Tarballs subidos `(container, path, bytes)`.
         uploads: StdMutex<Vec<(String, String, bytes::Bytes)>>,
+        /// Bodies pasados a `create` (para verificar el spec copiado del inspect).
+        created_bodies: StdMutex<Vec<bollard::models::ContainerCreateBody>>,
     }
 
     impl FakeEngine {
@@ -3462,6 +3464,7 @@ mod tests {
                 rename_count: StdMutex::new(0),
                 downloads: StdMutex::new(HashMap::new()),
                 uploads: StdMutex::new(Vec::new()),
+                created_bodies: StdMutex::new(Vec::new()),
             }
         }
 
@@ -3493,6 +3496,11 @@ mod tests {
 
         fn record(&self, call: String) {
             self.calls.lock().expect("mutex").push(call);
+        }
+
+        /// Último `ContainerCreateBody` pasado a `create`, clonado (o `None`).
+        fn last_create_body(&self) -> Option<bollard::models::ContainerCreateBody> {
+            self.created_bodies.lock().expect("mutex").last().cloned()
         }
 
         /// `(mode, content)` del último fichero subido cuyo path termina en `suffix`.
@@ -3556,9 +3564,10 @@ mod tests {
         fn create(
             &self,
             name: &str,
-            _config: Config<String>,
+            config: bollard::models::ContainerCreateBody,
         ) -> impl Future<Output = Result<(), String>> + Send {
             self.record(format!("create {name}"));
+            self.created_bodies.lock().expect("mutex").push(config);
             let failing = self.fail_on == Some("create");
             async move {
                 if failing {
@@ -3702,6 +3711,110 @@ mod tests {
         assert_eq!(calls[4], "start app");
         assert_eq!(calls[5], format!("remove {backup}"));
         assert_eq!(calls.len(), 6, "{calls:?}");
+    }
+
+    /// Regresión: `recreate_container` debe copiar el spec del `inspect` al
+    /// `ContainerCreateBody` que recibe `create` (imagen con tag limpio,
+    /// env/cmd/labels, `host_config` y redes), sin perder campos por el camino.
+    ///
+    /// No depende de un daemon: usa `FakeEngine`, que captura el body pasado a
+    /// `create` en `created_bodies`.
+    #[tokio::test]
+    async fn recreate_container_preserves_create_body() {
+        use bollard::models::{
+            ContainerConfig, EndpointSettings, HostConfig, HostConfigLogConfig, NetworkSettings,
+            RestartPolicy, RestartPolicyNameEnum,
+        };
+
+        let config = ContainerConfig {
+            image: Some("alpine:3.23".into()),
+            hostname: Some("webhost".into()),
+            env: Some(vec!["A=1".into(), "B=2".into()]),
+            cmd: Some(vec!["sh".into(), "-c".into(), "true".into()]),
+            labels: Some(HashMap::from([(
+                "maintainer".to_string(),
+                "test".to_string(),
+            )])),
+            tty: Some(true),
+            open_stdin: Some(true),
+            ..Default::default()
+        };
+
+        let inspect = bollard::models::ContainerInspectResponse {
+            id: Some("cid-old".into()),
+            config: Some(config),
+            host_config: Some(HostConfig {
+                restart_policy: Some(RestartPolicy {
+                    name: Some(RestartPolicyNameEnum::ALWAYS),
+                    maximum_retry_count: Some(3),
+                }),
+                log_config: Some(HostConfigLogConfig {
+                    typ: Some("json-file".into()),
+                    config: Some(HashMap::from([("max-size".to_string(), "10m".to_string())])),
+                }),
+                ..Default::default()
+            }),
+            network_settings: Some(NetworkSettings {
+                networks: Some(HashMap::from([(
+                    "bridge".to_string(),
+                    EndpointSettings::default(),
+                )])),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let engine = FakeEngine::new(inspect.clone());
+
+        recreate_container(&engine, "web", "cid-old", "alpine:3.23", None, None)
+            .await
+            .expect("la recreación debe completarse");
+
+        let body = engine
+            .last_create_body()
+            .expect("create debe haber recibido un body");
+
+        // Imagen: `repo:tag` limpio (sin pin `@sha256`).
+        assert_eq!(body.image.as_deref(), Some("alpine:3.23"), "imagen");
+        // env / cmd copiados del inspect.
+        assert_eq!(body.env, Some(vec!["A=1".into(), "B=2".into()]), "env");
+        assert_eq!(
+            body.cmd,
+            Some(vec!["sh".into(), "-c".into(), "true".into()]),
+            "cmd"
+        );
+        // labels copiados del inspect.
+        assert_eq!(
+            body.labels
+                .as_ref()
+                .and_then(|l| l.get("maintainer"))
+                .map(String::as_str),
+            Some("test"),
+            "labels"
+        );
+        // `host_config` idéntico al del inspect (restart_policy + log_config).
+        assert_eq!(body.host_config, inspect.host_config, "host_config");
+        // Redes preservadas como endpoints.
+        let endpoints = body
+            .networking_config
+            .as_ref()
+            .and_then(|n| n.endpoints_config.as_ref())
+            .expect("networking_config con endpoints_config");
+        assert!(
+            endpoints.contains_key("bridge"),
+            "la red `bridge` debe copiarse: {endpoints:?}"
+        );
+        // tty / open_stdin coherentes con el inspect.
+        assert_eq!(body.tty, Some(true), "tty");
+        assert_eq!(body.open_stdin, Some(true), "open_stdin");
+        // El nombre del contenedor no viaja en el body (va en
+        // `CreateContainerOptions`), así que se verifica en la secuencia de
+        // llamadas del fake.
+        let calls = engine.calls.lock().expect("mutex").clone();
+        assert!(
+            calls.iter().any(|c| c == "create web"),
+            "create debe recibir el nombre 'web': {calls:?}"
+        );
     }
 
     /// Spec, escenario «Error de subida al engine»: el upload del tarball
@@ -4046,7 +4159,7 @@ mod tests {
         labels: HashMap<String, String>,
     ) -> String {
         crate::test_support::ensure_fixture_image(docker).await;
-        let config = Config::<String> {
+        let config = bollard::models::ContainerCreateBody {
             image: Some("docker.io/library/alpine:3.23".into()),
             cmd: Some(vec!["sleep".to_string(), "600".to_string()]),
             labels: Some(labels),
@@ -4054,10 +4167,7 @@ mod tests {
         };
         docker
             .create_container(
-                Some(CreateContainerOptions {
-                    name: name.to_string(),
-                    platform: None,
-                }),
+                Some(CreateContainerOptionsBuilder::new().name(name).build()),
                 config,
             )
             .await
@@ -4094,11 +4204,12 @@ mod tests {
         docker
             .upload_to_container(
                 name,
-                Some(bollard::container::UploadToContainerOptions {
-                    path: "/".to_string(),
-                    no_overwrite_dir_non_dir: String::new(),
-                }),
-                bytes::Bytes::from(tar),
+                Some(
+                    bollard::query_parameters::UploadToContainerOptionsBuilder::new()
+                        .path("/")
+                        .build(),
+                ),
+                bollard::body_full(bytes::Bytes::from(tar)),
             )
             .await
             .expect("upload al fixture");
@@ -4110,9 +4221,11 @@ mod tests {
 
         let stream = docker.download_from_container(
             name,
-            Some(bollard::container::DownloadFromContainerOptions {
-                path: path.to_string(),
-            }),
+            Some(
+                bollard::query_parameters::DownloadFromContainerOptionsBuilder::new()
+                    .path(path)
+                    .build(),
+            ),
         );
         let mut tarball = Vec::new();
         let mut stream = std::pin::pin!(stream);
@@ -4220,9 +4333,11 @@ mod tests {
         // devuelve las entradas con nombres relativos al path pedido.)
         let stream = docker.download_from_container(
             &name,
-            Some(bollard::container::DownloadFromContainerOptions {
-                path: "/etc/vector".to_string(),
-            }),
+            Some(
+                bollard::query_parameters::DownloadFromContainerOptionsBuilder::new()
+                    .path("/etc/vector")
+                    .build(),
+            ),
         );
         let mut tarball = Vec::new();
         let mut stream = std::pin::pin!(stream);

@@ -6,12 +6,12 @@ use axum::{
     Router,
 };
 use bollard::{
-    container::{
-        InspectContainerOptions, ListContainersOptions, LogOutput, LogsOptions,
-        RemoveContainerOptions, RestartContainerOptions, StartContainerOptions,
-        StopContainerOptions,
+    container::LogOutput,
+    query_parameters::{
+        CreateImageOptionsBuilder, InspectContainerOptions, ListContainersOptions, LogsOptions,
+        RemoveContainerOptions, RemoveImageOptionsBuilder, RestartContainerOptions,
+        StartContainerOptions, StopContainerOptions, TagImageOptionsBuilder,
     },
-    image::{CreateImageOptions, RemoveImageOptions, TagImageOptions},
     Docker,
 };
 use futures::{pin_mut, StreamExt};
@@ -29,7 +29,7 @@ pub async fn find_container_by_name(
     name: &str,
 ) -> Result<bollard::models::ContainerSummary, AppError> {
     let containers = docker
-        .list_containers(Some(ListContainersOptions::<String> {
+        .list_containers(Some(ListContainersOptions {
             all: true,
             ..Default::default()
         }))
@@ -83,14 +83,26 @@ async fn fetch_containers_opts(
     db_pool: &DbPool,
     with_size: bool,
 ) -> Result<Vec<ContainerInfo>, AppError> {
-    let containers = docker
-        .list_containers(Some(ListContainersOptions::<String> {
+    // Un fallo al listar no debe convertirse en "0 contenedores" silencioso:
+    // se registra con contexto y se devuelve la lista vacía (degradación
+    // explícita) para no romper el contrato del endpoint.
+    let containers = match docker
+        .list_containers(Some(ListContainersOptions {
             all: true,
             size: with_size,
             ..Default::default()
         }))
         .await
-        .unwrap_or_default();
+    {
+        Ok(list) => list,
+        Err(e) => {
+            tracing::warn!(
+                "fetch_containers: list_containers falló (size={}): {e}; se devuelve lista vacía",
+                with_size
+            );
+            Vec::new()
+        }
+    };
 
     // Step 1: Pre-resolve bare digest images (async) before building ContainerInfo
     let mut resolved_images: std::collections::HashMap<String, String> =
@@ -297,7 +309,10 @@ async fn fetch_containers_opts(
                 image: image_name,
                 image_tag: tag,
                 status: c.status.as_deref().unwrap_or("unknown").to_string(),
-                state: c.state.as_deref().unwrap_or("unknown").to_string(),
+                state: c
+                    .state
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| "unknown".to_string()),
                 size_mb: ((c.size_rw.unwrap_or(0) as f64 / 1_048_576.0) * 100.0).round() / 100.0,
                 has_update: *has_update_map.get(&name).unwrap_or(&false),
                 updating: false,
@@ -332,10 +347,12 @@ pub async fn remove_old_image(docker: &Docker, old_image_id: &str) {
     match docker
         .remove_image(
             old_image_id,
-            Some(RemoveImageOptions {
-                force: false,
-                noprune: false,
-            }),
+            Some(
+                RemoveImageOptionsBuilder::new()
+                    .force(false)
+                    .noprune(false)
+                    .build(),
+            ),
             None,
         )
         .await
@@ -412,10 +429,15 @@ pub async fn verify_stable_running(
 }
 
 /// Stop a container by name (terminal `failed-stopped` state of the guard).
+///
+/// En bollard 0.22 un 304 del daemon se mapea a `Ok(AlreadyStopped)` que aquí
+/// se descarta con `map(|_| ())`; antes (0.21) era `Err`. Parar un contenedor
+/// ya parado —p. ej. durante una recreación— por tanto ya no falla.
 pub async fn stop_container(docker: &Docker, name: &str) -> Result<(), AppError> {
     docker
         .stop_container(name, None::<StopContainerOptions>)
         .await
+        .map(|_| ())
         .map_err(|e| AppError::Docker(format!("stop_container '{}': {}", name, e)))
 }
 
@@ -457,12 +479,13 @@ pub async fn pull_image(
         timeout_secs
     );
     let stream = docker.create_image(
-        Some(CreateImageOptions {
-            from_image: from_image.clone(),
-            tag,
-            platform,
-            ..Default::default()
-        }),
+        Some(
+            CreateImageOptionsBuilder::new()
+                .from_image(&from_image)
+                .tag(&tag)
+                .platform(&platform)
+                .build(),
+        ),
         None,
         None,
     );
@@ -494,7 +517,7 @@ pub async fn pull_image(
                 // rather than from `repo:tag@sha256:<d>`, which is not a stable
                 // source across registries.
                 let source = format!("{}@{}", repo, d);
-                let opts = TagImageOptions { repo, tag };
+                let opts = TagImageOptionsBuilder::new().repo(&repo).tag(&tag).build();
                 if let Err(e) = docker.tag_image(source.as_str(), Some(opts)).await {
                     tracing::error!(
                         "pull_image: falló el retag de '{}' tras pull por digest: {}",
@@ -659,8 +682,10 @@ async fn start_container_h(
     State(docker): State<Docker>,
     Path(name): Path<String>,
 ) -> Result<Json<serde_json::Value>, AppError> {
+    // bollard 0.22 mapea el 304 a `Ok(AlreadyStarted)`, no a `Err`: arrancar un
+    // contenedor ya arrancado devuelve `{"status":"ok"}` (idempotente).
     docker
-        .start_container(&name, None::<StartContainerOptions<String>>)
+        .start_container(&name, None::<StartContainerOptions>)
         .await
         .map_err(|e| AppError::NotFound(format!("start_container '{}': {}", name, e)))?;
     Ok(Json(serde_json::json!({"status": "ok"})))
@@ -670,6 +695,8 @@ async fn stop_container_h(
     State(docker): State<Docker>,
     Path(name): Path<String>,
 ) -> Result<Json<serde_json::Value>, AppError> {
+    // bollard 0.22 mapea el 304 a `Ok(AlreadyStopped)`, no a `Err`: parar un
+    // contenedor ya parado devuelve `{"status":"ok"}` (idempotente).
     docker
         .stop_container(&name, None::<StopContainerOptions>)
         .await
@@ -707,7 +734,7 @@ async fn logs_container_h(
     State(docker): State<Docker>,
     Path(name): Path<String>,
 ) -> Sse<impl futures::Stream<Item = Result<Event, Infallible>>> {
-    let options = LogsOptions::<String> {
+    let options = LogsOptions {
         follow: true,
         stdout: true,
         stderr: true,

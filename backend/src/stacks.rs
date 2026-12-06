@@ -5,11 +5,10 @@ use axum::{
     Router,
 };
 use bollard::{
-    container::{
-        InspectContainerOptions, ListContainersOptions, LogsOptions, RemoveContainerOptions,
-        StopContainerOptions,
+    query_parameters::{
+        InspectContainerOptions, ListContainersOptions, ListNetworksOptionsBuilder, LogsOptions,
+        RemoveContainerOptions, StopContainerOptions,
     },
-    network::ListNetworksOptions,
     Docker,
 };
 use futures::StreamExt;
@@ -128,13 +127,21 @@ pub(crate) fn stack_history_entry(
 }
 
 async fn list_stacks_h(State(docker): State<Docker>) -> Json<Vec<StackInfo>> {
-    let containers = docker
-        .list_containers(Some(ListContainersOptions::<String> {
+    // Fallo al listar ⇒ WARN con contexto + lista vacía (degradación visible,
+    // no un "no hay stacks" silencioso).
+    let containers = match docker
+        .list_containers(Some(ListContainersOptions {
             all: true,
             ..Default::default()
         }))
         .await
-        .unwrap_or_default();
+    {
+        Ok(list) => list,
+        Err(e) => {
+            tracing::warn!("list_stacks_h: list_containers falló: {e}; se devuelve lista vacía");
+            Vec::new()
+        }
+    };
     let mut projects: HashMap<String, Vec<StackService>> = HashMap::new();
     for c in &containers {
         let labels = c.labels.as_ref();
@@ -149,7 +156,10 @@ async fn list_stacks_h(State(docker): State<Docker>) -> Json<Vec<StackInfo>> {
                 .unwrap_or_default();
             let image = c.image.as_deref().unwrap_or("unknown").to_string();
             let status = c.status.as_deref().unwrap_or("unknown").to_string();
-            let state = c.state.as_deref().unwrap_or("unknown").to_string();
+            let state = c
+                .state
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| "unknown".to_string());
             projects.entry(project).or_default().push(StackService {
                 service,
                 container_name: name,
@@ -177,7 +187,7 @@ async fn update_stack_h(
 ) -> Result<Json<StackUpdateResponse>, AppError> {
     #![allow(clippy::too_many_arguments)]
     let containers = docker
-        .list_containers(Some(ListContainersOptions::<String> {
+        .list_containers(Some(ListContainersOptions {
             all: true,
             ..Default::default()
         }))
@@ -452,7 +462,7 @@ async fn down_stack_h(
     Path(project): Path<String>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let containers = docker
-        .list_containers(Some(ListContainersOptions::<String> {
+        .list_containers(Some(ListContainersOptions {
             all: true,
             ..Default::default()
         }))
@@ -469,7 +479,9 @@ async fn down_stack_h(
             .stop_container(&target.id, None::<StopContainerOptions>)
             .await
         {
-            // Already-stopped containers return 304; tolerate and continue.
+            // La tolerancia al 304 (contenedor ya parado) la aporta ahora el
+            // engine de bollard 0.22, que mapea `AlreadyStopped` a `Ok(())`;
+            // este `warn!` solo cubre fallos reales del stop.
             tracing::warn!("down_stack_h: stop de '{}' falló: {}", target.name, e);
         }
         if let Err(e) = docker
@@ -484,9 +496,11 @@ async fn down_stack_h(
     // Remove the project networks. In-use networks are tolerated with a WARN.
     let filter_label = format!("{}={}", LABEL_COMPOSE_PROJECT, project);
     let networks = docker
-        .list_networks(Some(ListNetworksOptions::<String> {
-            filters: HashMap::from([("label".to_string(), vec![filter_label])]),
-        }))
+        .list_networks(Some(
+            ListNetworksOptionsBuilder::new()
+                .filters(&HashMap::from([("label".to_string(), vec![filter_label])]))
+                .build(),
+        ))
         .await
         .unwrap_or_default();
     for network in project_networks(&networks, &project) {
@@ -518,13 +532,24 @@ async fn logs_stack_h(
     State(docker): State<Docker>,
     Path(project): Path<String>,
 ) -> Json<serde_json::Value> {
-    let containers = docker
-        .list_containers(Some(ListContainersOptions::<String> {
+    // Fallo al listar ⇒ WARN con contexto + lista vacía (degradación visible,
+    // no un "stack sin logs" silencioso).
+    let containers = match docker
+        .list_containers(Some(ListContainersOptions {
             all: true,
             ..Default::default()
         }))
         .await
-        .unwrap_or_default();
+    {
+        Ok(list) => list,
+        Err(e) => {
+            tracing::warn!(
+                "logs_stack_h: list_containers falló para '{}': {e}; se devuelve vacío",
+                project
+            );
+            Vec::new()
+        }
+    };
 
     let mut logs: Vec<serde_json::Value> = Vec::new();
 
@@ -545,7 +570,7 @@ async fn logs_stack_h(
             .map(|n| strip_name(n))
             .unwrap_or_default();
 
-        let opts = LogsOptions::<String> {
+        let opts = LogsOptions {
             stdout: true,
             stderr: true,
             tail: "50".into(),
