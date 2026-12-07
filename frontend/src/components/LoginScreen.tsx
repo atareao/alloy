@@ -10,7 +10,15 @@ export default function LoginScreen() {
   };
 
   return (
-    <Flex justify="center" style={{ padding: "var(--ant-padding-xl)" }}>
+    <Flex
+      justify="center"
+      align="center"
+      style={{
+        minHeight: "100vh",
+        background: "var(--ant-color-bg-base)",
+        padding: "var(--ant-padding-xl)",
+      }}
+    >
       <Card variant="outlined" style={{ maxWidth: 400, width: "100%", background: "var(--ant-color-bg-elevated)" }}>
         <Flex vertical align="center" gap="middle">
           <Title level={2} style={{ textAlign: "center", marginBottom: 0 }}>
