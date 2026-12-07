@@ -1,4 +1,10 @@
 # Changelog
+## [0.35.3] - 2026-12-07
+
+### Features
+
+- *(registry-auth)* Add ALLOY_REGISTRY_AUTH_JSON env var for direct credentials
+
 ## [0.35.2] - 2026-12-07
 
 ### Miscellaneous Tasks
