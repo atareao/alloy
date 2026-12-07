@@ -113,15 +113,22 @@ https://gitea.territoriolinux.es/v2/token?service=container_registry&scope=repos
 Sin variables de entorno **obligatorias**: sin credenciales el flujo sigue
 anónimo (registries públicos) igual que antes.
 
+- **`ALLOY_REGISTRY_AUTH_JSON`** *(opcional)*: variable de entorno con el JSON
+  completo de Docker `{"auths":{"<host>":{...}}}`. Toma prioridad sobre todas
+  las demás fuentes. Úsala para pasar credenciales directamente sin montar
+  archivos ni usar secrets.
+
 - **`DOCKER_CONFIG`** *(opcional)*: si apunta a un directorio, se lee
   `<DOCKER_CONFIG>/config.json`.
 - **Orden exacto de fuentes** (`credentials_for_registry`; gana la primera con el
   host y las rutas duplicadas se descartan con `HashSet`):
 
-  1. `$DOCKER_CONFIG/config.json`
-  2. `$HOME/.docker/config.json`
-  3. `/root/.docker/config.json`
-  4. `/run/secrets/alloy-registry-auth` (secreto Podman, misma forma
+  1. `ALLOY_REGISTRY_AUTH_JSON` *(variable de entorno)*: JSON completo
+     `{"auths":{…}}`; tiene la máxima prioridad
+  2. `$DOCKER_CONFIG/config.json`
+  3. `$HOME/.docker/config.json`
+  4. `/root/.docker/config.json`
+  5. `/run/secrets/alloy-registry-auth` (secreto Podman, misma forma
      `{"auths":{…}}`; se consulta siempre al final)
 
 - **Formato de cada entrada** (`auths.<host>`): `auth` en base64 de
@@ -139,11 +146,29 @@ no sirve**: `app` no puede leerlo y, además, `docker login` en el host escribe
 en el `$HOME` del usuario que lo ejecuta, no dentro del contenedor. **`docker
 login` en el host no basta.**
 
-La forma recomendada es montar las credenciales como **secreto** en
-`/run/secrets/alloy-registry-auth`, legible por `app` (p. ej. fichero `0440`
-con el GID correcto, o el `0444` por defecto de los secrets de compose).
-Alternativa: un `config.json` propio legible por `app` y
-`DOCKER_CONFIG=/home/app/.docker`.
+### Opción 1: Variable de entorno directa (`ALLOY_REGISTRY_AUTH_JSON`)
+
+En el `compose.yaml` del stack:
+
+```yaml
+services:
+  alloy:
+    environment:
+      ALLOY_REGISTRY_AUTH_JSON: '{"auths":{"gitea.territoriolinux.es":{"auth":"<base64>"}}}'
+```
+
+Generar el valor `auth`:
+
+```sh
+printf 'usuario:token' | base64
+```
+
+### Opción 2: Docker secret
+
+Montar las credenciales como **secreto** en `/run/secrets/alloy-registry-auth`,
+legible por `app` (p. ej. fichero `0440` con el GID correcto, o el `0444` por
+defecto de los secrets de compose). Alternativa: un `config.json` propio legible
+por `app` y `DOCKER_CONFIG=/home/app/.docker`.
 
 Contenido del secreto (una entrada por registry; forma `{"auths":{…}}`):
 

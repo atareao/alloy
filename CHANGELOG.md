@@ -1,4 +1,14 @@
 # Changelog
+## [0.36.0] - 2026-12-07
+
+### Documentation
+
+- *(changelog)* Add 0.35.3 entry for registry-auth env var feature
+## [0.35.3] - 2026-12-07
+
+### Miscellaneous Tasks
+
+- Release v0.35.3
 ## [0.35.2] - 2026-12-07
 
 ### Miscellaneous Tasks

@@ -165,7 +165,29 @@ pub fn docker_config_paths() -> Vec<PathBuf> {
 }
 
 /// Ruta del secreto Podman con la misma forma `{"auths":{...}}`.
+
+
+/// Lee las credenciales desde la variable de entorno `ALLOY_REGISTRY_AUTH_JSON`.
+/// Retorna `Some(creds)` si el JSON es válido y contiene el host, `None` en caso contrario.
+fn alloy_registry_auth_env(host: &str) -> Option<RegistryCredentials> {
+    if let Ok(json) = std::env::var(ALLOY_REGISTRY_AUTH_JSON_ENV) {
+        if let Some(creds) = parse_docker_config_auths(&json, host) {
+            return Some(creds);
+        }
+        tracing::debug!(
+            "registry_auth: variable establecida pero sin credenciales para '{}'", host
+        );
+    }
+    None
+}
+
 const PODMAN_SECRET_PATH: &str = "/run/secrets/alloy-registry-auth";
+
+/// Contiene credenciales de registry en formato `{"auths":{...}}` establecidas
+/// mediante la variable de entorno `ALLOY_REGISTRY_AUTH_JSON`.
+/// Si está establecida, toma prioridad sobre `DOCKER_CONFIG`, `~/.docker/config.json`,
+/// `/root/.docker/config.json` y el secreto Podman.
+const ALLOY_REGISTRY_AUTH_JSON_ENV: &str = "ALLOY_REGISTRY_AUTH_JSON";
 
 /// Resuelve credenciales para `host` recorriendo [`docker_config_paths`] en
 /// orden y quedándose con la primera fuente que contenga el host; luego
@@ -173,6 +195,16 @@ const PODMAN_SECRET_PATH: &str = "/run/secrets/alloy-registry-auth";
 pub fn credentials_for_registry(host: &str) -> Option<RegistryCredentials> {
     /// Aviso único, en toda la vida del proceso, de fuente ilegible.
     static WARNED: AtomicBool = AtomicBool::new(false);
+
+    // Primero: verificar variable de entorno ALLOY_REGISTRY_AUTH_JSON
+    if let Ok(json) = std::env::var(ALLOY_REGISTRY_AUTH_JSON_ENV) {
+        if let Some(creds) = alloy_registry_auth_env(host) {
+            tracing::debug!(
+                "registry_auth: credenciales desde variable de entorno ALLOY_REGISTRY_AUTH_JSON"
+            );
+            return Some(creds);
+        }
+    }
 
     // Nota: lectura local pequeña (~KB) dentro de un async; acotada por DIGEST_SEMAPHORE_LIMIT
     for path in docker_config_paths() {
@@ -463,4 +495,81 @@ mod tests {
 
         assert_eq!(resolved, Some(creds("user", "token")));
     }
+    /// 13. `ALLOY_REGISTRY_AUTH_JSON` env var tiene la máxima prioridad.
+    #[test]
+    fn test_credentials_for_registry_env_var_priority() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_env = std::env::var(ALLOY_REGISTRY_AUTH_JSON_ENV).ok();
+        let prev_docker_config = std::env::var("DOCKER_CONFIG").ok();
+        let prev_home = std::env::var("HOME").ok();
+        let dir = tempfile::tempdir().expect("tempdir");
+        // DOCKER_CONFIG and HOME point to empty config
+        std::fs::write(dir.path().join("config.json"), r#"{"auths":{}}"#).expect("config vacío");
+        std::env::set_var("DOCKER_CONFIG", dir.path());
+        std::env::set_var("HOME", dir.path());
+        // Set the env var with creds
+        std::env::set_var(
+            ALLOY_REGISTRY_AUTH_JSON_ENV,
+            r#"{"auths":{"gitea.example":{"auth":"dXNlcjp0b2tlbg=="}}}"#,
+        );
+
+        let resolved = credentials_for_registry("gitea.example");
+
+        match prev_env {
+            Some(value) => std::env::set_var(ALLOY_REGISTRY_AUTH_JSON_ENV, value),
+            None => std::env::remove_var(ALLOY_REGISTRY_AUTH_JSON_ENV),
+        }
+        match prev_docker_config {
+            Some(value) => std::env::set_var("DOCKER_CONFIG", value),
+            None => std::env::remove_var("DOCKER_CONFIG"),
+        }
+        match prev_home {
+            Some(value) => std::env::set_var("HOME", value),
+            None => std::env::remove_var("HOME"),
+        }
+
+        assert_eq!(
+            resolved,
+            Some(creds("user", "token")),
+            "ALLOY_REGISTRY_AUTH_JSON debe tener prioridad sobre DOCKER_CONFIG"
+        );
+    }
+
+    /// 14. `ALLOY_REGISTRY_AUTH_JSON` env var sin el host buscado → None.
+    #[test]
+    fn test_credentials_for_registry_env_var_missing_host() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_env = std::env::var(ALLOY_REGISTRY_AUTH_JSON_ENV).ok();
+        std::env::set_var(
+            ALLOY_REGISTRY_AUTH_JSON_ENV,
+            r#"{"auths":{"other.host":{"auth":"dXNlcjp0b2tlbg=="}}}"#,
+        );
+
+        let resolved = credentials_for_registry("gitea.example");
+
+        match prev_env {
+            Some(value) => std::env::set_var(ALLOY_REGISTRY_AUTH_JSON_ENV, value),
+            None => std::env::remove_var(ALLOY_REGISTRY_AUTH_JSON_ENV),
+        }
+
+        assert_eq!(resolved, None, "sin el host buscado debe devolver None");
+    }
+
+    /// 15. `ALLOY_REGISTRY_AUTH_JSON` con JSON inválido → None.
+    #[test]
+    fn test_credentials_for_registry_env_var_invalid_json() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_env = std::env::var(ALLOY_REGISTRY_AUTH_JSON_ENV).ok();
+        std::env::set_var(ALLOY_REGISTRY_AUTH_JSON_ENV, "{not json");
+
+        let resolved = credentials_for_registry("gitea.example");
+
+        match prev_env {
+            Some(value) => std::env::set_var(ALLOY_REGISTRY_AUTH_JSON_ENV, value),
+            None => std::env::remove_var(ALLOY_REGISTRY_AUTH_JSON_ENV),
+        }
+
+        assert_eq!(resolved, None, "JSON inválido debe devolver None");
+    }
 }
+
