@@ -1,6 +1,10 @@
 # Changelog
 ## [0.35.2] - 2026-12-07
 
+### Miscellaneous Tasks
+
+- Release v0.35.2
+
 ### Other
 
 - Sync develop → main (0.35.2) (#300)
