@@ -1,9 +1,15 @@
 # Changelog
+## [0.36.4] - 2026-12-07
+
+### Miscellaneous Tasks
+
+- *(openspec)* Post-archive cleanup of login-page-bg-fix leftovers
 ## [0.36.3] - 2026-12-07
 
 ### Miscellaneous Tasks
 
 - *(openspec)* Archive login-page-bg-fix, login-screen-bg, add-registry-auth-env
+- Release v0.36.3
 ## [0.36.2] - 2026-12-07
 
 ### Bug Fixes
