@@ -1,6 +1,6 @@
 [package]
 name = "alloy"
-version = "0.36.2"
+version = "0.36.3"
 edition = "2021"
 # `reqwest` 0.13 exige un MSRV de 1.85 (edition 2024 en su árbol de deps).
 rust-version = "1.85"

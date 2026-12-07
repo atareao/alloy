@@ -1,9 +1,18 @@
 # Changelog
+## [0.36.3] - 2026-12-07
+
+### Miscellaneous Tasks
+
+- *(openspec)* Archive login-page-bg-fix, login-screen-bg, add-registry-auth-env
 ## [0.36.2] - 2026-12-07
 
 ### Bug Fixes
 
 - *(ui)* Login page background follows theme (full-viewport)
+
+### Miscellaneous Tasks
+
+- Release v0.36.2
 ## [0.36.1] - 2026-12-07
 
 ### Documentation
