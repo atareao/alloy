@@ -1,9 +1,18 @@
 # Changelog
+## [0.36.1] - 2026-12-07
+
+### Documentation
+
+- *(registry-auth)* Add ALLOY_REGISTRY_AUTH_JSON config examples to deploy docs
 ## [0.36.0] - 2026-12-07
 
 ### Documentation
 
 - *(changelog)* Add 0.35.3 entry for registry-auth env var feature
+
+### Miscellaneous Tasks
+
+- Release v0.36.0
 ## [0.35.3] - 2026-12-07
 
 ### Miscellaneous Tasks

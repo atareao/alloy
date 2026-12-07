@@ -18,6 +18,18 @@ services:
       FQDN: ${FQDN}
       PORT: "3066"
       DEFAULT_ROLLBACK_ON_FAILURE: "true"
+      # ─────────────────────────────────────────────────────────────────
+      # Credenciales de registry para digest remoto (privado/Gitea)
+      # ─────────────────────────────────────────────────────────────────
+      # Opción 1: Variable de entorno directa (recomendada, más simple)
+      # ALLOY_REGISTRY_AUTH_JSON: '{"auths":{"gitea.territoriolinux.es":{"auth":"<base64>"}}}'
+      # Generar <base64>: printf "usuario:token" | base64
+      #
+      # Opción 2: Docker secret (requiere: docker secret create alloy_registry_auth - < archivo.json)
+      # secrets:
+      #   alloy_registry_auth:
+      #     external: true
+      # ─────────────────────────────────────────────────────────────────
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - alloy-data:/app/data
