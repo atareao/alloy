@@ -1,4 +1,9 @@
 # Changelog
+## [0.35.2] - 2026-12-07
+
+### Other
+
+- Sync develop → main (0.35.2) (#300)
 ## [0.35.1] - 2026-12-06
 
 ### Bug Fixes
@@ -8,6 +13,10 @@
 ### Documentation
 
 - *(openspec)* Archiva docker-api-version-negotiation (#291)
+
+### Miscellaneous Tasks
+
+- Release v0.35.1
 ## [0.35.0] - 2026-12-06
 
 ### Bug Fixes
