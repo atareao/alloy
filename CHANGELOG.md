@@ -1,9 +1,18 @@
 # Changelog
+## [0.36.2] - 2026-12-07
+
+### Bug Fixes
+
+- *(ui)* Login page background follows theme (full-viewport)
 ## [0.36.1] - 2026-12-07
 
 ### Documentation
 
 - *(registry-auth)* Add ALLOY_REGISTRY_AUTH_JSON config examples to deploy docs
+
+### Miscellaneous Tasks
+
+- Release v0.36.1
 ## [0.36.0] - 2026-12-07
 
 ### Documentation
