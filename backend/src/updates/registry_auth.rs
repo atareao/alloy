@@ -165,7 +165,29 @@ pub fn docker_config_paths() -> Vec<PathBuf> {
 }
 
 /// Ruta del secreto Podman con la misma forma `{"auths":{...}}`.
+
+
+/// Lee las credenciales desde la variable de entorno `ALLOY_REGISTRY_AUTH_JSON`.
+/// Retorna `Some(creds)` si el JSON es válido y contiene el host, `None` en caso contrario.
+fn alloy_registry_auth_env(host: &str) -> Option<RegistryCredentials> {
+    if let Ok(json) = std::env::var(ALLOY_REGISTRY_AUTH_JSON_ENV) {
+        if let Some(creds) = parse_docker_config_auths(&json, host) {
+            return Some(creds);
+        }
+        tracing::debug!(
+            "registry_auth: variable establecida pero sin credenciales para '{}'", host
+        );
+    }
+    None
+}
+
 const PODMAN_SECRET_PATH: &str = "/run/secrets/alloy-registry-auth";
+
+/// Contiene credenciales de registry en formato `{"auths":{...}}` establecidas
+/// mediante la variable de entorno `ALLOY_REGISTRY_AUTH_JSON`.
+/// Si está establecida, toma prioridad sobre `DOCKER_CONFIG`, `~/.docker/config.json`,
+/// `/root/.docker/config.json` y el secreto Podman.
+const ALLOY_REGISTRY_AUTH_JSON_ENV: &str = "ALLOY_REGISTRY_AUTH_JSON";
 
 /// Resuelve credenciales para `host` recorriendo [`docker_config_paths`] en
 /// orden y quedándose con la primera fuente que contenga el host; luego
@@ -173,6 +195,16 @@ const PODMAN_SECRET_PATH: &str = "/run/secrets/alloy-registry-auth";
 pub fn credentials_for_registry(host: &str) -> Option<RegistryCredentials> {
     /// Aviso único, en toda la vida del proceso, de fuente ilegible.
     static WARNED: AtomicBool = AtomicBool::new(false);
+
+    // Primero: verificar variable de entorno ALLOY_REGISTRY_AUTH_JSON
+    if let Ok(json) = std::env::var(ALLOY_REGISTRY_AUTH_JSON_ENV) {
+        if let Some(creds) = alloy_registry_auth_env(host) {
+            tracing::debug!(
+                "registry_auth: credenciales desde variable de entorno ALLOY_REGISTRY_AUTH_JSON"
+            );
+            return Some(creds);
+        }
+    }
 
     // Nota: lectura local pequeña (~KB) dentro de un async; acotada por DIGEST_SEMAPHORE_LIMIT
     for path in docker_config_paths() {
