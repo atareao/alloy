@@ -13,6 +13,8 @@ Procedimiento para (re)desplegar Alloy en el servidor `co1` **pinchando una vers
 - **Stacks read-only**: alloy monta `/home/lorenzo/docker:/home/lorenzo/docker:ro` **y** `/home/lorenzo/docker/dockge/stacks:/opt/stacks:ro`. Los labels de Dockge apuntan a `/opt/stacks/<project>` (su path interno), así que sin ese remapeo las recreaciones con `configs:` inline fallan en fail-closed. El `/opt/stacks` del host es legado y está vacío: **no** lo montes. Detalle: [`docs/compose-inline-configs.md`](compose-inline-configs.md).
 - **Credenciales de registry (digest)**: para resolver el digest de imágenes en registries privados/autenticados (p. ej. Gitea), monta el secreto `/run/secrets/alloy-registry-auth` o usa `DOCKER_CONFIG`; `/root/.docker/config.json` **no aplica** al usuario `app` (no-root). Detalle: [`docs/registry-auth-digest.md`](registry-auth-digest.md).
 
+  - **Opción directa**: variable de entorno `ALLOY_REGISTRY_AUTH_JSON` con JSON completo `{"auths":{…}}`. Toma prioridad sobre todas las demás fuentes.
+
 ## Requisitos
 
 - La versión objetivo debe estar **publicada** en GHCR. El workflow de release publica **dos** etiquetas por release: `ghcr.io/atareao/alloy:X.Y.Z` **y** `ghcr.io/atareao/alloy:latest` (`.github/workflows/release.yml`).
