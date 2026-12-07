@@ -1,7 +1,7 @@
 # auth/startup-config Specification
 
 ## Purpose
-TBD - created by archiving change fail-fast-oidc-secret. Update Purpose after archive.
+Gobierna la validación de la configuración OIDC en el arranque: detectar ajustes obligatorios ausentes o en blanco, abortar el proceso en ese caso y no alterar los valores ni el flujo OIDC normal. Existe porque Alloy no tiene fallback a JWT simple: arrancar con OIDC incompleto produce un servidor que sirve HTTP pero no puede autenticar a nadie, un fallo silencioso peor que no arrancar.
 
 ## Requirements
 

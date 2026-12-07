@@ -20,6 +20,8 @@ jobs:
           token: ${{ secrets.GH_PAT }}
           fetch-depth: 0
           fetch-tags: true
+      - name: Guard de sincronía de versión
+        run: ./scripts/check-version-sync.sh .
       - name: Install git-cliff
         uses: taiki-e/install-action@v2
         with:

@@ -1,7 +1,7 @@
 # frontend/brand-assets Specification
 
 ## Purpose
-TBD - created by archiving change pwa-icons. Update Purpose after archive.
+Fija el set de assets de marca del frontend —iconos PWA (incluido el maskable de 512), favicon y apple-touch-icon— y la coherencia entre los ficheros de `frontend/public/`, el HTML y el manifest. Existe para que cada referencia a un icono resuelva a un asset existente con las dimensiones y los propósitos declarados, y para que un asset huérfano o mal dimensionado no pase desapercibido.
 
 ## Requirements
 
