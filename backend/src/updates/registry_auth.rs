@@ -165,7 +165,7 @@ pub fn docker_config_paths() -> Vec<PathBuf> {
 }
 
 /// Ruta del secreto Podman con la misma forma `{"auths":{...}}`.
-
+const PODMAN_SECRET_PATH: &str = "/run/secrets/alloy-registry-auth";
 
 /// Lee las credenciales desde la variable de entorno `ALLOY_REGISTRY_AUTH_JSON`.
 /// Retorna `Some(creds)` si el JSON es válido y contiene el host, `None` en caso contrario.
@@ -175,13 +175,12 @@ fn alloy_registry_auth_env(host: &str) -> Option<RegistryCredentials> {
             return Some(creds);
         }
         tracing::debug!(
-            "registry_auth: variable establecida pero sin credenciales para '{}'", host
+            "registry_auth: variable establecida pero sin credenciales para '{}'",
+            host
         );
     }
     None
 }
-
-const PODMAN_SECRET_PATH: &str = "/run/secrets/alloy-registry-auth";
 
 /// Contiene credenciales de registry en formato `{"auths":{...}}` establecidas
 /// mediante la variable de entorno `ALLOY_REGISTRY_AUTH_JSON`.
@@ -197,7 +196,7 @@ pub fn credentials_for_registry(host: &str) -> Option<RegistryCredentials> {
     static WARNED: AtomicBool = AtomicBool::new(false);
 
     // Primero: verificar variable de entorno ALLOY_REGISTRY_AUTH_JSON
-    if let Ok(json) = std::env::var(ALLOY_REGISTRY_AUTH_JSON_ENV) {
+    if let Ok(_json) = std::env::var(ALLOY_REGISTRY_AUTH_JSON_ENV) {
         if let Some(creds) = alloy_registry_auth_env(host) {
             tracing::debug!(
                 "registry_auth: credenciales desde variable de entorno ALLOY_REGISTRY_AUTH_JSON"
@@ -572,4 +571,3 @@ mod tests {
         assert_eq!(resolved, None, "JSON inválido debe devolver None");
     }
 }
-
