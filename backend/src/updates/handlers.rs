@@ -975,16 +975,51 @@ pub async fn update_container_h(
     // Verificar digest remoto antes de hacer pull
     let image_id = container.image_id.as_deref().unwrap_or("").to_string();
     let (needs_pull, remote_digest, manifest_digest) =
-        match crate::updates::digest::check_remote_digest_with_docker(image, &docker).await {
+        match check_remote_digest_with_docker(image, &docker).await {
             Ok((manifest, config, _)) => {
-                // Use last_remote_digest from DB if available, fallback to image_id
-                let last_remote = {
+                // PRIMARY: Use actual running image config digest (image_id)
+                let needs = crate::updates::common::needs_update(&image_id, &config);
+
+                // RESEED: If up-to-date but DB has stale last_remote_digest, correct it
+                if !needs {
                     let conn = db_pool.get().await.map_err(AppError::from_pool)?;
                     let guard = conn.lock().map_err(AppError::from_pool)?;
-                    crate::db::get_container_last_remote_digest(&guard, &name)
-                        .unwrap_or_else(|| image_id.clone())
-                };
-                let needs = crate::updates::common::needs_update(&last_remote, &config);
+                    if let Some(stored) = crate::db::get_container_last_remote_digest(&guard, &name)
+                    {
+                        if crate::updates::common::needs_update(&stored, &image_id) {
+                            tracing::debug!(
+                            "update_container: reseeding last_remote_digest for '{}' from {} to {}",
+                            name,
+                            crate::updates::digest::short_digest(&stored),
+                            crate::updates::digest::short_digest(&image_id)
+                        );
+                            let _ = crate::db::update_container_last_remote_digest(
+                                &guard, &name, &image_id,
+                            );
+                        }
+                    } else {
+                        // First run: seed last_remote_digest
+                        tracing::debug!(
+                            "update_container: seeding last_remote_digest for '{}' = {}",
+                            name,
+                            crate::updates::digest::short_digest(&image_id)
+                        );
+                        let _ = crate::db::update_container_last_remote_digest(
+                            &guard, &name, &image_id,
+                        );
+                    }
+                    return Ok(Json(UpdateProgress {
+                        container: name,
+                        status: "already-up-to-date".into(),
+                        done: true,
+                        error: None,
+                        total: 0,
+                        checked: 0,
+                        updated: 0,
+                        errors: 0,
+                        ..Default::default()
+                    }));
+                }
                 (needs, config, manifest)
             }
             Err(e) => {
@@ -1213,7 +1248,7 @@ pub async fn update_all_h(
         clear_suppression(&name, &terminal_failed, &rolled_back).await;
         // Verificar digest remoto antes de hacer pull
         let (needs_pull, remote_digest, manifest_digest) =
-            match crate::updates::digest::check_remote_digest_with_docker(&image, &docker).await {
+            match check_remote_digest_with_docker(&image, &docker).await {
                 Ok((manifest, config, _)) => {
                     let has_update = image_id.as_ref().is_none_or(|local_digest| {
                         let local_short = crate::updates::digest::short_digest(local_digest);
@@ -1710,13 +1745,10 @@ async fn check_and_apply_all(
 
         match check_remote_digest_with_docker(&image_full, docker).await {
             Ok((manifest_digest, config_digest, _)) => {
-                // Use last_remote_digest from DB if available, fallback to image_id.
-                // This correctly handles non-DockerHub registries where image_id
-                // becomes a manifest digest after recreate with image@manifest_digest.
-                let local_ref = last_remote_digest_map
-                    .get(&name)
-                    .map(|s| s.as_str())
-                    .unwrap_or(&image_id);
+                // Use the container's actual image_id as the primary local reference.
+                // The last_remote_digest from DB may be stale; we compare against
+                // what the container is actually running (image_id).
+                let local_ref = &image_id;
                 let has_update = crate::updates::common::needs_update(local_ref, &config_digest);
 
                 tracing::info!(
@@ -1748,6 +1780,8 @@ async fn check_and_apply_all(
                             // was no stored value and no update pending) so subsequent
                             // cycles have a baseline; the recreate paths persist it after
                             // a successful recreate.
+                            // Reseed to the container's actual image_id (not config_digest)
+                            // because image_id is what the container is currently running.
                             if should_seed_last_remote_digest(
                                 last_remote_digest_map.contains_key(&name),
                                 has_update,
@@ -1755,7 +1789,7 @@ async fn check_and_apply_all(
                                 if let Err(e) = db::update_container_last_remote_digest(
                                     &conn_lock,
                                     &name,
-                                    &config_digest,
+                                    &image_id,
                                 ) {
                                     tracing::error!(
                                         "check_and_apply_all: error seeding last_remote_digest for '{}': {}",
@@ -2584,81 +2618,6 @@ async fn apply_single_policy(
     }
 }
 
-#[allow(dead_code)]
-#[allow(clippy::too_many_arguments)]
-async fn apply_policies_background(
-    docker: &Docker,
-    settings: &Arc<Mutex<Settings>>,
-    state_notify: &Arc<Notify>,
-    tx: &broadcast::Sender<StateEvent>,
-    progress_cache: &Arc<Mutex<BatchProgress>>,
-    progress_tx: &broadcast::Sender<UpdateProgress>,
-    update_history: &Arc<Mutex<Vec<UpdateHistoryEntry>>>,
-    update_policies: &Arc<Mutex<Vec<UpdatePolicy>>>,
-    db_pool: &DbPool,
-    pending: &[PendingUpdate],
-    terminal_failed: &TerminalFailed,
-    rolled_back: &RolledBackGuard,
-) {
-    tracing::info!(
-        "apply_policies_background: iniciando con {} pendientes: {:?}",
-        pending.len(),
-        pending.iter().map(|p| &p.name).collect::<Vec<_>>()
-    );
-    let policies = update_policies.lock().await.clone();
-    let policy_map: HashMap<String, UpdatePolicy> = policies
-        .into_iter()
-        .map(|p| (p.container.clone(), p))
-        .collect();
-    let mut any_success = false;
-
-    for p in pending {
-        // Sin política específica se construye el fallback desde los defaults
-        // de `Settings`.
-        let policy = match policy_map.get(&p.name) {
-            Some(pol) => pol.clone(),
-            None => settings.lock().await.fallback_update_policy(p.name.clone()),
-        };
-        let _ = apply_single_policy(
-            docker,
-            settings,
-            state_notify,
-            progress_cache,
-            progress_tx,
-            update_history,
-            db_pool,
-            tx,
-            terminal_failed,
-            rolled_back,
-            p,
-            &policy,
-            &mut any_success,
-            0, // total
-            0, // checked
-            0, // updated
-            0, // errors
-        )
-        .await;
-    }
-
-    // Safety net: limpiar dangling images que hayan podido quedar
-    tracing::info!("apply_policies_background: completado, iniciando prune de imágenes dangling");
-    let result = prune_dangling_images(docker).await;
-    log_prune_result("safety-net", &result);
-
-    // Enviar StateEvent para que el frontend refresque inmediatamente
-    if any_success {
-        tracing::info!("apply_policies_background: enviando StateEvent para refrescar frontend");
-        let containers = fetch_containers(docker, &None, db_pool)
-            .await
-            .unwrap_or_else(|e| {
-                tracing::warn!("apply_policies_background: fetch_containers (refresh) falló: {e}");
-                Vec::new()
-            });
-        let _ = tx.send(StateEvent { containers });
-    }
-}
-
 /// Prune dangling images (no tag, no container reference)
 pub(crate) async fn prune_dangling_images(
     docker: &Docker,
@@ -2703,7 +2662,7 @@ pub(crate) fn log_prune_result(
 /// Llama a `check_remote_digest_with_docker` con la referencia de imagen completa.
 /// Retorna el digest remoto o cadena vacía si falla la consulta.
 async fn check_remote_digest_on_image(image_full: &str, docker: &Docker) -> String {
-    match crate::updates::digest::check_remote_digest_with_docker(image_full, docker).await {
+    match check_remote_digest_with_docker(image_full, docker).await {
         Ok((_manifest, config, _)) => config,
         Err(_) => String::new(),
     }
@@ -2874,6 +2833,46 @@ mod tests {
         assert!(!should_seed_last_remote_digest(false, true));
         assert!(!should_seed_last_remote_digest(true, false));
         assert!(!should_seed_last_remote_digest(true, true));
+    }
+
+    /// RED (fix-false-positive-updates / handlers spec): `check_and_apply_all`
+    /// debe usar el `image_id` real del contenedor como referencia primaria
+    /// (no el `last_remote_digest` stale de BD) y reseedear la BD a `image_id`
+    /// cuando no hay update. `check_and_apply_all` es inline (Docker+registry),
+    /// no unit-testable sin daemon: shape-test acotado al slice de la función
+    /// (precedente: `test_no_unwrap_on_pool_or_lock_in_scheduler`).
+    #[test]
+    fn test_check_and_apply_all_uses_image_id_over_stale_last_remote_digest() {
+        let src = include_str!("handlers.rs");
+        let start = src
+            .find("async fn check_and_apply_all(")
+            .expect("check_and_apply_all debe existir");
+        let rest = &src[start..];
+        let end = rest
+            .find("pub async fn check_all_h(")
+            .expect("check_all_h debe existir tras check_and_apply_all");
+        let slice = &rest[..end];
+
+        assert!(
+            !slice.contains("unwrap_or(&image_id)"),
+            "check_and_apply_all no debe usar el last_remote_digest stale de BD \
+             con fallback a image_id como referencia local primaria"
+        );
+        assert!(
+            slice.contains("needs_update(&image_id, &config_digest)")
+                || slice.contains("let local_ref = &image_id"),
+            "check_and_apply_all debe comparar needs_update contra el image_id real"
+        );
+        let reseeds_to_image_id = slice
+            .match_indices("update_container_last_remote_digest")
+            .any(|(i, _)| {
+                let window_end = (i + 300).min(slice.len());
+                slice[i..window_end].contains("&image_id")
+            });
+        assert!(
+            reseeds_to_image_id,
+            "check_and_apply_all debe reseedear last_remote_digest a image_id cuando no hay update"
+        );
     }
 
     // ── should_advance_digest (gating de `recreated`) ────────

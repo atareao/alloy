@@ -834,8 +834,30 @@ fn compute_update_decision(
         Ok(r) => r,
         Err(_) => return None,
     };
-    let local_ref = last_remote.unwrap_or(image_id);
-    let mut has_update = crate::updates::common::needs_update(local_ref, &remote.config_digest);
+    // Use image_id as the primary local reference. The last_remote_digest
+    // from DB may be stale; we compare against what the container is
+    // actually running (image_id).
+    // However, if last_remote matches the remote config_digest, the container
+    // is up to date (e.g., DB was seeded correctly but image_id is a manifest
+    // digest). In that case, no update and old_digest reflects last_remote.
+    let image_id_matches = !crate::updates::common::needs_update(image_id, &remote.config_digest);
+    let mut has_update;
+    let old_digest;
+    if image_id_matches {
+        has_update = false;
+        old_digest = image_id.to_string();
+    } else if let Some(lr) = last_remote {
+        if !crate::updates::common::needs_update(lr, &remote.config_digest) {
+            has_update = false;
+            old_digest = lr.to_string();
+        } else {
+            has_update = true;
+            old_digest = image_id.to_string();
+        }
+    } else {
+        has_update = true;
+        old_digest = image_id.to_string();
+    };
     // Anti-bucle: no volver a actualizar por una resolución degradada del mismo
     // manifest que ya se aplicó en un ciclo anterior.
     if degraded_update_suppressed(
@@ -847,7 +869,7 @@ fn compute_update_decision(
     }
     Some(UpdateDecision {
         has_update,
-        old_digest: local_ref.to_string(),
+        old_digest,
         config_digest: remote.config_digest.clone(),
         manifest_digest: remote.manifest_digest.clone(),
         degraded: remote.degraded,
@@ -880,7 +902,9 @@ where
 ///
 /// A degraded resolution MUST NOT be persisted as-is (it reuses the manifest
 /// digest and would break the next comparison). In that case the running
-/// container is inspected and its real image id is stored instead. Failures are
+/// container is inspected and its real image id is stored instead. If inspect
+/// fails, fall back to persisting the config_digest (which equals the manifest
+/// digest in degraded mode) so the DB is never left stale. Failures are
 /// logged with `ERROR` instead of panicking.
 async fn persist_last_remote_digest_after_recreate(
     docker: &Docker,
@@ -904,19 +928,19 @@ async fn persist_last_remote_digest_after_recreate(
                     Some(image_id) => image_id,
                     None => {
                         tracing::error!(
-                            "update_check: inspect_container('{}') sin image id; no se persiste last_remote_digest",
+                            "update_check: inspect_container('{}') sin image id; usando config_digest como fallback",
                             name
                         );
-                        return;
+                        config_digest.to_string()
                     }
                 },
                 Err(e) => {
                     tracing::error!(
-                        "update_check: inspect_container('{}') falló: {}; no se persiste last_remote_digest",
+                        "update_check: inspect_container('{}') falló: {}; usando config_digest como fallback",
                         name,
                         e
                     );
-                    return;
+                    config_digest.to_string()
                 }
             }
         }
@@ -1346,6 +1370,86 @@ mod tests {
             compute_update_decision(&ok, Some("sha256:C"), "sha256:img", Some("sha256:M2"))
                 .unwrap();
         assert!(allowed.has_update);
+    }
+
+    /// RED (fix-false-positive-updates / scheduler spec scenario 1):
+    /// last_remote_digest en BD está stale, pero el contenedor ya corre el
+    /// image_id que coincide con el config_digest remoto => no hay update.
+    /// La referencia primaria debe ser el image_id real, no el last_remote stale.
+    #[test]
+    fn test_compute_update_decision_stale_last_remote_but_image_id_matches_remote() {
+        let ok: Result<RemoteDigest, String> = Ok(remote(
+            "sha256:manifest",
+            "sha256:NEW", // remote config_digest
+            "latest",
+            false,
+        ));
+        // last_remote (DB) stale = OLD, pero image_id real = NEW (ya al día)
+        let d = compute_update_decision(&ok, Some("sha256:OLD"), "sha256:NEW", None).unwrap();
+        assert!(
+            !d.has_update,
+            "no debe reportar update: image_id real ya coincide con remote config_digest"
+        );
+        // old_digest debe reflejar la referencia local real (image_id), no el stale
+        assert_eq!(
+            d.old_digest, "sha256:NEW",
+            "old_digest debe basarse en image_id real, no en last_remote_digest stale"
+        );
+    }
+
+    /// RED (fix-false-positive-updates / persistence spec scenario 3):
+    /// resolución degradada + inspect falla => no debe retornar dejando la BD
+    /// sin persistir; debe persistir el config_digest de fallback (best-effort)
+    /// para que el siguiente ciclo pueda reseedear desde image_id real.
+    #[tokio::test]
+    async fn test_persist_last_remote_digest_after_recreate_degraded_inspect_failure_persists_fallback(
+    ) {
+        use rusqlite::params;
+
+        // DB de fichero (tempdir) con esquema real.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("test.db");
+        let db_path_str = db_path.to_str().expect("utf8 path");
+        let pool = crate::db::init_db(db_path_str).await.expect("init_db");
+
+        // Sembrar contenedor con last_remote_digest stale.
+        {
+            let conn = pool.get().await.expect("conn");
+            let guard = conn.lock().expect("lock");
+            guard
+                .execute(
+                    "INSERT INTO containers (id, name, image, image_tag, last_remote_digest, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, datetime('now'))",
+                    params!["id1", "c1", "nginx", "latest", "sha256:stale-old"],
+                )
+                .expect("insert container");
+        }
+
+        // Docker apuntando a endpoint local inexistente => inspect falla.
+        let docker =
+            Docker::connect_with_http("http://127.0.0.1:1", 1, bollard::API_DEFAULT_VERSION)
+                .expect("docker client");
+
+        persist_last_remote_digest_after_recreate(
+            &docker,
+            &pool,
+            "c1",
+            true,                  // degraded
+            "sha256:manifest-dig", // config_digest (degraded == manifest) fallback
+        )
+        .await;
+
+        let stored = {
+            let conn = pool.get().await.expect("conn");
+            let guard = conn.lock().expect("lock");
+            crate::db::get_container_last_remote_digest(&guard, "c1")
+        };
+
+        assert_eq!(
+            stored.as_deref(),
+            Some("sha256:manifest-dig"),
+            "ante fallo de inspect en resolución degradada debe persistir el config_digest fallback, no dejar stale"
+        );
     }
 
     // ── Decisión de persistencia (degradado → inspeccionar contenedor) ──
