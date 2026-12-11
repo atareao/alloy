@@ -934,6 +934,45 @@ dE2hhNG+Hv+Qa27Rms+1Wqe2Gw==
         );
     }
 
+    // Escenario «Caché caducada con rotación de clave servida» del spec
+    // `auth/jwks` (change `jwks-ttl-rotation-test`): la caché está caducada por
+    // TTL y el IdP ya rota la clave; la validación debe hacer un único refetch
+    // (la caducidad y el kid desconocido no suman dos fetches) y validar con la
+    // clave nueva.
+    #[tokio::test]
+    async fn expired_cache_with_rotation_refetches_once_and_validates() {
+        let server = LocalJwks::start(jwks_for("old", OLD_N)).await;
+        let validator = JwtValidator::with_ttl(
+            &server.issuer,
+            "client-123",
+            std::time::Duration::from_secs(60),
+        );
+        let past = std::time::Instant::now() - std::time::Duration::from_secs(61);
+        validator.seed_cache(vec![(Some("old".into()), dummy_decoding_key())], past);
+
+        server.set(jwks_for("new", NEW_N));
+        let token = sign_rs256_token(&server.issuer, "client-123", Some("new"), NEW_PEM);
+        let claims = validator
+            .validate_token(&token)
+            .await
+            .expect("expired cache with rotation should refetch once and validate");
+        assert_eq!(claims.sub, "user-1");
+        assert_eq!(
+            server.hits(),
+            1,
+            "TTL expiry and unknown kid must not sum two fetches"
+        );
+        let now = std::time::Instant::now();
+        assert!(
+            !validator.needs_refresh(Some("new"), now),
+            "cache must hold the rotated key"
+        );
+        assert!(
+            validator.needs_refresh(Some("old"), now),
+            "old key must be gone"
+        );
+    }
+
     #[tokio::test]
     async fn known_kid_does_not_refetch() {
         let server = LocalJwks::start(jwks_for("old", OLD_N)).await;
