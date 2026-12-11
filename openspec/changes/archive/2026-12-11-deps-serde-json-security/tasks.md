@@ -14,5 +14,5 @@
 - [x] `cargo audit` sin RUSTSEC-2026-0659/0649/0650.
 - [x] Docs/spec: delta en `security/dependency-hygiene`.
 - [x] Nota de release marcada en `openspec/changes/archive/2026-12-11-jwks-refetch-rate-limit/tasks.md`.
-- [ ] Commit gitmoji → PR a `develop` → merge → `openspec archive`.
-- [ ] Release `v0.36.7` (PR `develop` → `main`).
+- [x] Commit gitmoji `eee9879` → PR a `develop`.
+- [ ] Release `v0.36.7` (PR `develop` → `main`). Pendiente al archivar; se anota en el handoff.
