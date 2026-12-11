@@ -1,9 +1,26 @@
 # Changelog
+## [0.36.5] - 2026-12-10
+
+### Bug Fixes
+
+- *(updates)* Eliminate false positive updates using image_id as primary reference
+
+### Documentation
+
+- *(openspec)* Completa los Purpose pendientes de cinco specs (#293) (#294)
+- *(openspec)* Archiva spec-purpose-hygiene (#293) (#295)
+- *(openspec)* Archiva ci-version-sync-guard y cierra PLAN-053 (#296) (#298)
+- *(ci)* Documenta el guard de sincronía de versión (#296) (#299)
+
+### Miscellaneous Tasks
+
+- *(release)* Añade guard de sincronía de versión (#296) (#297)
 ## [0.36.4] - 2026-12-07
 
 ### Miscellaneous Tasks
 
 - *(openspec)* Post-archive cleanup of login-page-bg-fix leftovers
+- Release v0.36.4
 ## [0.36.3] - 2026-12-07
 
 ### Miscellaneous Tasks
