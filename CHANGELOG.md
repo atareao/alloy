@@ -1,4 +1,23 @@
 # Changelog
+## [0.36.6] - 2026-12-11
+
+### Bug Fixes
+
+- *(auth)* Refrescar JWKS ante rotación de clave del IdP y TTL de caché
+- *(auth)* Acotar y coalescer el refetch de JWKS
+
+### Documentation
+
+- Archive PLAN-054 (fix false positive updates)
+- *(openspec)* Archivar change jwks-key-rotation
+- *(openspec)* Marcar tarea 5.2 del change jwks-key-rotation (#304)
+- *(plans)* Archivar PLAN-055 (jwks key rotation) (#304)
+- *(openspec)* Archivar change jwks-ttl-rotation-test
+- *(openspec)* Archivar change jwks-refetch-rate-limit
+
+### Testing
+
+- *(jwks)* Cubrir TTL vencido con rotación de clave servida
 ## [0.36.5] - 2026-12-10
 
 ### Bug Fixes
@@ -15,6 +34,7 @@
 ### Miscellaneous Tasks
 
 - *(release)* Añade guard de sincronía de versión (#296) (#297)
+- Release v0.36.5
 ## [0.36.4] - 2026-12-07
 
 ### Miscellaneous Tasks
