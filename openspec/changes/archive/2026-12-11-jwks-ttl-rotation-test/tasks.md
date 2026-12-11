@@ -15,6 +15,6 @@
 - [x] `cd backend && cargo test` verde (776 passed, 0 failed).
 - [x] `cd backend && just check` limpio (fmt + clippy `-D warnings`).
 - [x] Docs: `docs/jwks-key-rotation.md` actualizado (tabla de tests + follow-up cerrado).
-- [ ] Commit gitmoji en `feature/jwks-ttl-rotation-test` → PR a `develop` → merge.
-- [ ] `openspec archive jwks-ttl-rotation-test --yes` **después** del commit.
-- [ ] `plans/PLAN-056.md` renombrado a `PLAN-056-ARCHIVED.md`.
+- [x] Commit gitmoji en `feature/jwks-ttl-rotation-test` (`7bc0dfd`) → PR a `develop`.
+- [x] `openspec archive jwks-ttl-rotation-test --yes` **después** del commit.
+- [x] `plans/PLAN-056.md` renombrado a `PLAN-056-ARCHIVED.md`.
