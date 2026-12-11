@@ -1,0 +1,32 @@
+# jwks-key-rotation — Refresco de JWKS y rotación de clave del IdP
+
+## Qué es
+Corrige el bug [#304](https://github.com/atareao/alloy/issues/304): tras rotar la clave de firma del proveedor OIDC (Pocket ID v3), el login de Alloy se rompía de forma permanente (`no matching JWK found for token`) hasta reiniciar el contenedor. `JwtValidator` cacheaba las JWKS en memoria **solo cuando estaban vacías**, sin TTL ni refresco ante un `kid` desconocido. La feature añade caducidad por TTL y refresco automático ante `kid` desconocido, de modo que Alloy se auto-sana sin reinicio.
+
+## Ficheros implicados
+- `backend/src/state.rs` — `JwtValidator` (único fichero de producción; cache con `kid`, TTL y refetch).
+- `openspec/changes/jwks-key-rotation/` — change SDD (proposal, spec delta `auth/jwks`, design, tasks).
+- `plans/PLAN-055.md` — plan de la feature.
+
+## Cómo funciona
+- La caché pasa a ser `JwksCache { keys: Vec<(Option<String>, DecodingKey)>, fetched_at: Option<Instant> }`, es decir, guarda el `kid` de cada clave y el instante del último fetch.
+- `fetch_jwks()` (público, misma firma; sigue invocándose al arrancar en `main.rs`) lee además `key["kid"]` y registra `fetched_at = Instant::now()`.
+- `needs_refresh(kid, now)` decide el refresco: caché vacía/nunca obtenida, TTL vencido (`saturating_duration_since(*fetched_at) >= ttl`) o `kid` presente que no casa con ninguna clave. Un `kid` ausente no fuerza refresco.
+- `validate_token()` extrae el `kid` de la cabecera JWS con `jsonwebtoken::decode_header` (sin verificar). Si `needs_refresh`, hace **un único** `fetch_jwks()` y valida; si el `kid` está presente, decodifica **solo** contra la clave que casa, y si no casa tras el refresco devuelve `Err("no matching JWK found for token")`. Con `kid` ausente itera las claves cacheadas (comportamiento previo). Tope de un refetch por invocación, sin bucles.
+- La validación **no se relaja**: se mantiene RS256 + `set_issuer` + `set_audience` + `validate_exp`.
+
+## Variables / configuración
+- No hay variables de entorno nuevas. El TTL tiene un valor por defecto de **15 minutos** (`DEFAULT_JWKS_TTL`), inyectable por código vía `JwtValidator::with_ttl(issuer, client_id, ttl)`.
+
+## Cómo habilitar / desplegar
+- No requiere configuración: el cambio es transparente. Al desplegar la nueva imagen, el primer login puebla la caché (auto-fetch) y, a partir de ahí, cualquier rotación de clave del IdP se resuelve automáticamente en el siguiente login.
+
+## Decisiones
+- **Refetch ante `kid` desconocido con reintento único**: resuelve la rotación sin reinicio y sin bucles contra un IdP roto.
+- **TTL con refresco perezoso (15 min)** en vez de un worker periódico: menos superficie y el refresco ocurre en el siguiente login.
+- **`std::sync::RwLock`** en vez de `tokio::sync::RwLock`: los guards nunca se sostienen a través de un `.await`; permite que `needs_refresh` sea síncrono/puro.
+- Detalle completo en `openspec/changes/jwks-key-rotation/design.md`.
+
+## Follow-ups
+- Ampliar tests de integración `validate_token` para el escenario de TTL vencido con rotación servida (hoy cubierto por unidad + integración parcial).
+- Valorar rate-limit global del refetch por `kid` desconocido si apareciese abuso (hoy acotado por invocación y por TTL).

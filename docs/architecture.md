@@ -149,6 +149,7 @@ Cada uno usa `BroadcastStream` wrapping un `broadcast::Receiver`. La autenticaci
 - **Claves HMAC cacheadas**: `SessionKeys` (encoding/decoding) se construye una vez desde la config al arrancar y vive en `AppState`; `auth.rs` solo construye claves desde secreto en `hmac_encoding_key`/`hmac_decoding_key` (vacío o solo espacios → `None`, lo que mantiene el fail-closed 500/401)
 - **Expiración saturante**: los tiempos transcurridos/remanentes de sesión usan `saturating_sub`, de modo que un token con `iat`/`last_active` en el futuro (reloj desajustado) se trata como «0 transcurrido» en vez de desbordar el proceso
 - **JwtValidator** en `state.rs`: estilo PocketID/oxinbox, con `fetch_jwks()` al startup y auto-fetch en primer uso
+- **Refresco de JWKS ante rotación**: la caché guarda el `kid` de cada clave y un `fetched_at`; `validate_token` refresca **una vez** (reintento único) cuando el `kid` del token es desconocido o la caché supera el TTL (15 min, configurable). Evita que una rotación de clave del IdP rompa el login hasta reiniciar ([#304](https://github.com/atareao/alloy/issues/304)). Ver `docs/jwks-key-rotation.md`.
 
 #### 6. Docker API via Bollard
 
