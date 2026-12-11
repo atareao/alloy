@@ -5,8 +5,9 @@ Corrige el bug [#304](https://github.com/atareao/alloy/issues/304): tras rotar l
 
 ## Ficheros implicados
 - `backend/src/state.rs` — `JwtValidator` (único fichero de producción; cache con `kid`, TTL y refetch).
-- `openspec/changes/jwks-key-rotation/` — change SDD (proposal, spec delta `auth/jwks`, design, tasks).
-- `plans/PLAN-055.md` — plan de la feature.
+- `openspec/specs/auth/jwks/spec.md` — spec consolidada de la capability.
+- `openspec/changes/archive/` — changes SDD archivados: `jwks-key-rotation` (fix de #304) y `jwks-ttl-rotation-test` (cobertura del escenario combinado, #306).
+- `plans/PLAN-055-ARCHIVED.md` y `plans/PLAN-056-ARCHIVED.md` — planes de ambas fases.
 
 ## Cómo funciona
 - La caché pasa a ser `JwksCache { keys: Vec<(Option<String>, DecodingKey)>, fetched_at: Option<Instant> }`, es decir, guarda el `kid` de cada clave y el instante del último fetch.
@@ -27,6 +28,22 @@ Corrige el bug [#304](https://github.com/atareao/alloy/issues/304): tras rotar l
 - **`std::sync::RwLock`** en vez de `tokio::sync::RwLock`: los guards nunca se sostienen a través de un `.await`; permite que `needs_refresh` sea síncrono/puro.
 - Detalle completo en `openspec/changes/jwks-key-rotation/design.md`.
 
+## Tests
+
+Los tests viven en el módulo `#[cfg(test)] mod tests` de `backend/src/state.rs`. Los de
+`needs_refresh` son unitarios y puros (sin red); los de `validate_token` levantan un JWKS
+local con `LocalJwks` en `127.0.0.1:0` y cuentan los hits del endpoint.
+
+Escenarios de integración cubiertos:
+
+| Test | Qué cubre |
+|---|---|
+| `rotation_new_kid_refetches_once_and_validates` | Rotación con caché fresca: un refetch y valida. |
+| `expired_cache_with_rotation_refetches_once_and_validates` | **TTL vencido + rotación servida**: un único refetch (la caducidad y el `kid` nuevo no suman dos), valida y la caché queda con la clave nueva. |
+| `unknown_kid_refreshes_once_and_errors` | `kid` desconocido no publicado: un refetch y error. |
+| `empty_cache_auto_fetches_and_validates` | Caché vacía: auto-fetch en el primer uso. |
+| `known_kid_does_not_refetch` | `kid` cacheado: sin refetch. |
+| `token_without_kid_validates_against_cached_keys` | Token sin `kid`: itera la caché sin refetch. |
+
 ## Follow-ups
-- Ampliar tests de integración `validate_token` para el escenario de TTL vencido con rotación servida (hoy cubierto por unidad + integración parcial).
 - Valorar rate-limit global del refetch por `kid` desconocido si apareciese abuso (hoy acotado por invocación y por TTL).
