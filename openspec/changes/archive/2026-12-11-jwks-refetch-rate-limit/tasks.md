@@ -22,4 +22,4 @@
 - [x] Commit gitmoji `e211365` en `feature/jwks-refetch-rate-limit`.
 - [x] `openspec archive jwks-refetch-rate-limit --yes` **después** del commit.
 - [x] `plans/PLAN-057.md` → `PLAN-057-ARCHIVED.md`.
-- [ ] Release posterior: `release/v0.36.6` con #305, #307 y #308.
+- [x] Release posterior: v0.36.6 publicada con #305, #307 y #308 (tag `v0.36.6`, 2026-12-11).

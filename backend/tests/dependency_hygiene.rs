@@ -118,6 +118,78 @@ fn alloy_lock_dependencies(lock: &str) -> Option<Vec<String>> {
     None
 }
 
+/// Extrae la versión de un paquete `package` desde un `Cargo.lock` (formato
+/// lockfile v3: bloques `[[package]]` con `name = "..."` y `version = "..."`).
+///
+/// Recorre los bloques línea a línea, sin dependencias externas. Devuelve la
+/// primera coincidencia (suficiente para crates del workspace como `serde_json`).
+fn lockfile_package_version(lock: &str, package: &str) -> Option<String> {
+    let mut in_pkg = false;
+    let mut current_name: Option<String> = None;
+    let mut current_version: Option<String> = None;
+    for line in lock.lines() {
+        let trimmed = line.trim();
+        if trimmed == "[[package]]" {
+            if let (Some(name), Some(ver)) = (&current_name, &current_version) {
+                if name == package {
+                    return Some(ver.clone());
+                }
+            }
+            in_pkg = true;
+            current_name = None;
+            current_version = None;
+            continue;
+        }
+        if !in_pkg {
+            continue;
+        }
+        if let Some(value) = trimmed.strip_prefix("name = ") {
+            current_name = Some(value.trim().trim_matches('"').to_string());
+        } else if let Some(value) = trimmed.strip_prefix("version = ") {
+            current_version = Some(value.trim().trim_matches('"').to_string());
+        }
+    }
+    if let (Some(name), Some(ver)) = (current_name, current_version) {
+        if name == package {
+            return Some(ver);
+        }
+    }
+    None
+}
+
+/// Compara versiones semánticas numéricas (`major.minor.patch[. ...]`).
+///
+/// Devuelve `true` si `actual >= minimum`. Cada componente se compara como
+/// entero; los componentes ausentes se tratan como 0 (p. ej. `"1.0" == "1.0.0"`).
+/// Los sufijos prerelease se ignoran tomando solo el prefijo numérico de cada
+/// componente (`"1.0.0-beta.1"` se compara como `1.0.0`) — decisión documentada:
+/// este helper se usa para pins de seguridad mínimos, no para ordenar prereleases.
+fn version_at_least(actual: &str, minimum: &str) -> bool {
+    fn components(v: &str) -> Vec<u64> {
+        v.split('.')
+            .map(|part| {
+                let numeric: String = part.chars().take_while(|c| c.is_ascii_digit()).collect();
+                numeric.parse::<u64>().unwrap_or(0)
+            })
+            .collect()
+    }
+
+    let a = components(actual);
+    let m = components(minimum);
+    let len = a.len().max(m.len());
+    for i in 0..len {
+        let av = *a.get(i).unwrap_or(&0);
+        let mv = *m.get(i).unwrap_or(&0);
+        if av > mv {
+            return true;
+        }
+        if av < mv {
+            return false;
+        }
+    }
+    true
+}
+
 #[test]
 fn yaml_dependency_is_serde_yaml_ng() {
     // 1) La sección `[dependencies]` del manifiesto debe renombrar
@@ -234,5 +306,40 @@ fn yaml_semantics_are_preserved() {
     assert!(
         invalid.is_err(),
         "el YAML malformado `a: [1, 2` debe devolver Err"
+    );
+}
+
+#[test]
+fn version_at_least_compares_semver_components() {
+    // Igual.
+    assert!(version_at_least("1.0.157", "1.0.157"));
+    // Mayor.
+    assert!(version_at_least("1.0.158", "1.0.157"));
+    assert!(version_at_least("2.0.0", "1.9.9"));
+    // Menor.
+    assert!(!version_at_least("1.0.154", "1.0.157"));
+    assert!(!version_at_least("0.9.9", "1.0.0"));
+    // Distintos largos: comparación numérica, no lexicográfica.
+    assert!(!version_at_least("1.0.9", "1.0.10"));
+    assert!(version_at_least("1.0.10", "1.0.9"));
+    // Componente ausente tratado como 0.
+    assert!(version_at_least("1.0", "1.0.0"));
+    assert!(!version_at_least("1.0", "1.0.1"));
+    // Sufijos prerelease ignorados por diseño (se compara solo el prefijo numérico).
+    assert!(version_at_least("1.0.157-beta.1", "1.0.157"));
+    assert!(!version_at_least("1.0.156-beta.1", "1.0.157"));
+}
+
+/// Requirement (change `deps-serde-json-security`): `serde_json` MUST estar
+/// parcheado frente a RUSTSEC-2026-0650. La versión mínima segura es 1.0.157.
+#[test]
+fn serde_json_lockfile_is_patched() {
+    let lock = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.lock"))
+        .expect("no se pudo leer backend/Cargo.lock");
+    let v =
+        lockfile_package_version(&lock, "serde_json").expect("Cargo.lock debe contener serde_json");
+    assert!(
+        version_at_least(&v, "1.0.157"),
+        "serde_json {v} < 1.0.157 (RUSTSEC-2026-0650)"
     );
 }
