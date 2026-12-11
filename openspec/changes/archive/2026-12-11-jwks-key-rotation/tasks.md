@@ -25,4 +25,4 @@
 ## 5. Auditoría, integración y cierre
 
 - [x] 5.1 `@rust-reviewer`: aprobado sin bloqueantes.
-- [ ] 5.2 PR `feature/jwks-key-rotation` → `develop` (`Closes #304`) y archivo del change.
+- [x] 5.2 PR `feature/jwks-key-rotation` → `develop` (`Closes #304`) y archivo del change.
