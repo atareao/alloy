@@ -7,7 +7,7 @@ Define el ciclo de vida de las JWKS del issuer OIDC en `JwtValidator`: cache en 
 
 ### Requirement: El validador MUST refrescar las JWKS ante un `kid` desconocido
 
-Al validar un token, `JwtValidator::validate_token` MUST leer el `kid` de la cabecera JWS. Si el `kid` está presente y no coincide con ninguna clave cacheada, MUST invocar `fetch_jwks()` exactamente una vez y reintentar la validación una única vez con las claves nuevas. Si tras el refresco el `kid` sigue sin coincidir, MUST devolver error (`no matching JWK found for token`) sin reintentos adicionales.
+Al validar un token, `JwtValidator::validate_token` MUST leer el `kid` de la cabecera JWS. Si el `kid` está presente y no coincide con ninguna clave cacheada, MUST invocar `fetch_jwks()` como máximo una vez (sujeto al throttle y al single-flight de la requirement de coalescencia) y reintentar la validación una única vez con las claves nuevas. Si tras el refresco el `kid` sigue sin coincidir, MUST devolver error (`no matching JWK found for token`) sin reintentos adicionales.
 
 #### Scenario: Rotación de clave — kid nuevo se resuelve sin reinicio
 
@@ -83,3 +83,48 @@ Con la caché vacía, `validate_token` MUST seguir obteniendo las JWKS en el pri
 - **GIVEN** el arranque de `main`
 - **WHEN** se llama a `jwt_validator.fetch_jwks()`
 - **THEN** la llamada compila y funciona como hoy (misma firma pública)
+
+### Requirement: El validador MUST coalescer y acotar los refrescos de JWKS
+
+`JwtValidator` MUST garantizar que no hay más de un `fetch_jwks()` en vuelo a la vez (single-flight). Tras adquirir el gate de refresco, MUST re-evaluar la necesidad de refresco con el estado actual de la caché antes de lanzar el fetch, de modo que las peticiones concurrentes que esperaban no repitan el trabajo ya hecho.
+
+Todo refresco disparado desde `validate_token` MUST registrar su instante. Un refresco motivado por un `kid` desconocido sobre una caché no caducada MUST permitirse como máximo una vez por ventana de `min_refetch_interval` (por defecto 5 s). Dentro de la ventana, `validate_token` MUST NOT invocar `fetch_jwks()` y MUST devolver `no matching JWK found for token` si el `kid` no está en caché.
+
+La caducidad por TTL MUST NOT quedar bloqueada por el throttle: una caché caducada MUST refrescarse aunque la ventana esté activa. `fetch_jwks()` invocado directamente (arranque) MUST NOT armar el throttle.
+
+`min_refetch_interval` MUST ser configurable por constructor; el valor por defecto MUST ser 5 s.
+
+#### Scenario: Validaciones concurrentes con kid desconocido comparten un único refresco
+
+- **GIVEN** una caché fresca con `kid` `"old"` y el JWKS del issuer publicando solo `"old"`
+- **AND** N validaciones concurrentes de tokens con `kid` `"attacker-N"` distinto cada una
+- **WHEN** todas invocan `validate_token` a la vez
+- **THEN** el servidor JWKS recibe exactamente un hit
+- **AND** todas devuelven `no matching JWK found for token`
+
+#### Scenario: Kid desconocido dentro de la ventana no repite el refresco
+
+- **GIVEN** un refresco por `kid` desconocido ya realizado hace menos de `min_refetch_interval`
+- **AND** la caché no ha caducado
+- **WHEN** llega otro token con otro `kid` desconocido
+- **THEN** `validate_token` no invoca `fetch_jwks()`
+- **AND** devuelve `no matching JWK found for token`
+
+#### Scenario: Ventana vencida permite reintentar el refresco
+
+- **GIVEN** el último refresco desde `validate_token` ocurrió hace más de `min_refetch_interval`
+- **AND** la caché contiene `"old"` y el issuer ahora publica `"new"`
+- **WHEN** se valida un token con `kid` `"new"`
+- **THEN** invoca `fetch_jwks()`, valida con éxito y la caché queda con `"new"`
+
+#### Scenario: El refresco por TTL no queda bloqueado por el throttle
+
+- **GIVEN** una caché caducada por TTL y un refresco previo dentro de la ventana
+- **WHEN** se valida cualquier token
+- **THEN** invoca `fetch_jwks()` antes de validar
+
+#### Scenario: El fetch del arranque no arma el throttle
+
+- **GIVEN** un validador cuyo `fetch_jwks()` fue invocado directamente al arrancar
+- **WHEN** se valida un token con un `kid` que el issuer publica pero aún no estaba cacheado
+- **THEN** se permite el refresco de rotación (no se trata como dentro de la ventana)

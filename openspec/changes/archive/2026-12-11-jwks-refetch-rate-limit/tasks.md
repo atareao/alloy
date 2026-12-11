@@ -19,7 +19,7 @@
 - [x] `cd backend && cargo clippy --all-targets -- -D warnings` y `cargo fmt -- --check` limpios.
 - [x] Auditoría `@rust-reviewer`: APROBADO; aplicadas la unificación de la decisión bajo el gate, `pub const` y nota en `needs_refresh`.
 - [x] Docs: `docs/jwks-key-rotation.md` (ventana, trade-off, tabla de tests).
-- [ ] Commit gitmoji en `feature/jwks-refetch-rate-limit` → PR a `develop` → merge.
-- [ ] `openspec archive jwks-refetch-rate-limit --yes` **después** del commit.
-- [ ] `plans/PLAN-057.md` → `PLAN-057-ARCHIVED.md`; `HANDOFF.md` actualizado.
+- [x] Commit gitmoji `e211365` en `feature/jwks-refetch-rate-limit`.
+- [x] `openspec archive jwks-refetch-rate-limit --yes` **después** del commit.
+- [x] `plans/PLAN-057.md` → `PLAN-057-ARCHIVED.md`.
 - [ ] Release posterior: `release/v0.36.6` con #305, #307 y #308.
