@@ -53,6 +53,9 @@ pub struct JwtValidator {
     issuer: String,
     client_id: String,
     ttl: std::time::Duration,
+    min_refetch_interval: std::time::Duration,
+    last_refresh: Arc<std::sync::Mutex<Option<std::time::Instant>>>,
+    refresh_gate: Arc<tokio::sync::Mutex<()>>,
 }
 
 #[derive(Clone)]
@@ -74,6 +77,8 @@ impl JwksCache {
 
 const DEFAULT_JWKS_TTL: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 
+pub const DEFAULT_MIN_REFETCH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+
 impl JwtValidator {
     pub fn new(issuer: &str, client_id: &str) -> Self {
         Self::with_ttl(issuer, client_id, DEFAULT_JWKS_TTL)
@@ -81,11 +86,25 @@ impl JwtValidator {
 
     /// Constructor con TTL configurable (útil en tests para forzar caducidad).
     pub fn with_ttl(issuer: &str, client_id: &str, ttl: std::time::Duration) -> Self {
+        Self::with_limits(issuer, client_id, ttl, DEFAULT_MIN_REFETCH_INTERVAL)
+    }
+
+    /// Constructor con TTL y ventana mínima entre refetches por `kid`
+    /// desconocido (rate-limit, change `jwks-refetch-rate-limit`).
+    pub fn with_limits(
+        issuer: &str,
+        client_id: &str,
+        ttl: std::time::Duration,
+        min_refetch_interval: std::time::Duration,
+    ) -> Self {
         Self {
             cache: Arc::new(std::sync::RwLock::new(JwksCache::empty())),
             issuer: issuer.to_string(),
             client_id: client_id.to_string(),
             ttl,
+            min_refetch_interval,
+            last_refresh: Arc::new(std::sync::Mutex::new(None)),
+            refresh_gate: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
@@ -93,6 +112,10 @@ impl JwtValidator {
     /// obtenida, si ha caducado según TTL, o si el `kid` del token es conocido
     /// pero no está presente en la caché. Un token sin `kid` (`None`) no exige
     /// refresco por sí mismo (se intenta contra las claves cacheadas).
+    ///
+    /// Nota: esta es la decisión básica. El throttle por ventana mínima entre
+    /// refetches por `kid` desconocido (change `jwks-refetch-rate-limit`) se
+    /// aplica solo dentro de `validate_token`, vía `decide_refresh`.
     pub fn needs_refresh(&self, kid: Option<&str>, now: std::time::Instant) -> bool {
         let cache = self.cache.read().unwrap_or_else(|e| e.into_inner());
         Self::cache_needs_refresh(&cache, kid, now, self.ttl)
@@ -120,6 +143,54 @@ impl JwtValidator {
                 .any(|(cached_kid, _)| cached_kid.as_deref() == Some(k)),
             None => false,
         }
+    }
+
+    /// Decisión pura de refresco con throttle (change
+    /// `jwks-refetch-rate-limit`): la caducidad por TTL o la caché vacía
+    /// siempre refrescan; un `kid` desconocido solo refresca si han pasado
+    /// al menos `window` desde el último intento (o si nunca hubo intento).
+    fn decide_refresh(
+        expired: bool,
+        cache_empty: bool,
+        unknown_kid: bool,
+        last_refresh: Option<std::time::Instant>,
+        now: std::time::Instant,
+        window: std::time::Duration,
+    ) -> bool {
+        if expired || cache_empty {
+            return true;
+        }
+        if unknown_kid {
+            return last_refresh.is_none_or(|t| now.saturating_duration_since(t) >= window);
+        }
+        false
+    }
+
+    /// Motivo de refresco según el estado actual de la caché. Lee los locks
+    /// y los suelta antes de devolver (nunca cruza un `.await`).
+    fn refresh_reason(&self, kid: Option<&str>, now: std::time::Instant) -> (bool, bool, bool) {
+        let cache = self.cache.read().unwrap_or_else(|e| e.into_inner());
+        let expired = cache
+            .fetched_at
+            .is_some_and(|fetched_at| now.saturating_duration_since(fetched_at) >= self.ttl);
+        let cache_empty = cache.keys.is_empty();
+        let unknown_kid = kid.is_some_and(|k| {
+            !cache
+                .keys
+                .iter()
+                .any(|(cached_kid, _)| cached_kid.as_deref() == Some(k))
+        });
+        (expired, cache_empty, unknown_kid)
+    }
+
+    fn last_refresh_value(&self) -> Option<std::time::Instant> {
+        *self.last_refresh.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Marca el intento de refetch (`last_refresh = Some(now)`) ANTES del
+    /// fetch, para que el throttle se arme aunque el fetch falle.
+    fn mark_refresh_attempt(&self, now: std::time::Instant) {
+        *self.last_refresh.lock().unwrap_or_else(|e| e.into_inner()) = Some(now);
     }
 
     pub async fn fetch_jwks(&self) -> Result<(), String> {
@@ -175,8 +246,25 @@ impl JwtValidator {
 
         let now = std::time::Instant::now();
         if self.needs_refresh(header_kid.as_deref(), now) {
-            // Reintento único: un solo fetch ante caché vacía/caducada/kid desconocido.
-            self.fetch_jwks().await?;
+            // Single-flight: un solo fetch en vuelo; el resto espera al gate
+            // y reevalúa contra la caché ya refrescada. El gate (tokio Mutex)
+            // es el único guard que cruza el await; ningún RwLock/std Mutex
+            // de caché o throttle se sostiene a través del fetch.
+            let _gate = self.refresh_gate.lock().await;
+            let now = std::time::Instant::now();
+            let (expired, empty, unknown) = self.refresh_reason(header_kid.as_deref(), now);
+            let last = self.last_refresh_value();
+            if Self::decide_refresh(
+                expired,
+                empty,
+                unknown,
+                last,
+                now,
+                self.min_refetch_interval,
+            ) {
+                self.mark_refresh_attempt(now);
+                self.fetch_jwks().await?;
+            }
         }
 
         let keys: Vec<(Option<String>, jsonwebtoken::DecodingKey)> = {
@@ -223,6 +311,13 @@ impl JwtValidator {
         let mut cache = self.cache.write().unwrap_or_else(|e| e.into_inner());
         cache.keys = keys;
         cache.fetched_at = Some(fetched_at);
+    }
+
+    /// Costura de test: siembra el instante del último refetch por `kid`
+    /// desconocido (ventana de throttle), sin tocar la caché.
+    #[cfg(test)]
+    fn seed_last_refresh(&self, at: std::time::Instant) {
+        *self.last_refresh.lock().unwrap_or_else(|e| e.into_inner()) = Some(at);
     }
 
     /// Costura de test: número de claves en caché.
@@ -439,6 +534,7 @@ impl axum::extract::FromRef<AppState> for Arc<Notify> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{Duration, Instant};
 
     // ── OidcMetadata deserialization ─────────────────────────
 
@@ -642,6 +738,95 @@ mod tests {
             Some("unknown"),
             now,
             std::time::Duration::from_secs(60)
+        ));
+    }
+
+    // ── JwtValidator::decide_refresh (change jwks-refetch-rate-limit) ──
+    //
+    // Requirement de coalescencia del spec `auth/jwks` («Refetch JWKS ante
+    // kid desconocido acotado», change `jwks-refetch-rate-limit`, #308): los
+    // kid desconocidos concurrentes comparten un único refetch y, tras ese
+    // intento, el throttle acota los siguientes a uno por ventana. La
+    // decisión pura que lo gobierna es `decide_refresh`: caducidad o caché
+    // vacía siempre refrescan; un kid desconocido solo fuera de la ventana
+    // (o sin intento previo). Sin motivo, nunca refresca.
+
+    #[test]
+    fn decide_refresh_expired_always_allows() {
+        let now = Instant::now();
+        assert!(JwtValidator::decide_refresh(
+            true,
+            false,
+            false,
+            Some(now),
+            now,
+            Duration::from_secs(60)
+        ));
+    }
+
+    #[test]
+    fn decide_refresh_empty_cache_allows() {
+        let now = Instant::now();
+        assert!(JwtValidator::decide_refresh(
+            false,
+            true,
+            false,
+            Some(now),
+            now,
+            Duration::from_secs(60)
+        ));
+    }
+
+    #[test]
+    fn decide_refresh_unknown_kid_without_previous_attempt_allows() {
+        let now = Instant::now();
+        assert!(JwtValidator::decide_refresh(
+            false,
+            false,
+            true,
+            None,
+            now,
+            Duration::from_secs(60)
+        ));
+    }
+
+    #[test]
+    fn decide_refresh_unknown_kid_within_window_blocks() {
+        let now = Instant::now();
+        assert!(!JwtValidator::decide_refresh(
+            false,
+            false,
+            true,
+            Some(now),
+            now,
+            Duration::from_secs(60)
+        ));
+    }
+
+    #[test]
+    fn decide_refresh_unknown_kid_at_window_boundary_allows() {
+        let now = Instant::now();
+        let last = now - Duration::from_secs(60);
+        assert!(JwtValidator::decide_refresh(
+            false,
+            false,
+            true,
+            Some(last),
+            now,
+            Duration::from_secs(60)
+        ));
+    }
+
+    #[test]
+    fn decide_refresh_without_reason_does_not_refresh() {
+        let now = Instant::now();
+        assert!(!JwtValidator::decide_refresh(
+            false,
+            false,
+            false,
+            None,
+            now,
+            Duration::from_secs(60)
         ));
     }
 
@@ -1002,5 +1187,151 @@ dE2hhNG+Hv+Qa27Rms+1Wqe2Gw==
             .expect("token without kid should validate against cache");
         assert_eq!(claims.sub, "user-1");
         assert_eq!(server.hits(), 1, "token without kid must not refetch");
+    }
+
+    // ── Rate-limit de refetch por kid desconocido (change
+    //    `jwks-refetch-rate-limit`, issue #308) ─────────────────────────
+    //
+    // Spec `auth/jwks` — Requirement «Refetch JWKS ante kid desconocido
+    // acotado»: un `kid` desconocido solo puede disparar un refetch como
+    // máximo cada `min_refetch_interval`, los `kid` desconocidos concurrentes
+    // comparten un único refetch, la caducidad por TTL nunca se ve bloqueada
+    // por la ventana, y el fetch de arranque no arma la ventana. Estos tests
+    // definen ese comportamiento nuevo (fase RED: fallan sin el gate).
+
+    #[tokio::test]
+    async fn concurrent_unknown_kids_share_single_refetch() {
+        let server = LocalJwks::start(jwks_for("old", OLD_N)).await;
+        let validator = JwtValidator::with_limits(
+            &server.issuer,
+            "client-123",
+            std::time::Duration::from_secs(60),
+            std::time::Duration::from_secs(60),
+        );
+
+        let mut handles = Vec::new();
+        for i in 0..10 {
+            let validator = validator.clone();
+            let issuer = server.issuer.clone();
+            handles.push(tokio::spawn(async move {
+                let kid = format!("attacker-{i}");
+                let token = sign_rs256_token(&issuer, "client-123", Some(&kid), NEW_PEM);
+                validator.validate_token(&token).await
+            }));
+        }
+        for handle in handles {
+            let result = handle.await.expect("spawned validation must not panic");
+            assert!(result.is_err(), "unknown kid must fail validation");
+        }
+        assert_eq!(
+            server.hits(),
+            1,
+            "concurrent unknown kids must share a single refetch"
+        );
+    }
+
+    #[tokio::test]
+    async fn unknown_kid_within_throttle_window_does_not_refetch() {
+        let server = LocalJwks::start(jwks_for("old", OLD_N)).await;
+        let validator = JwtValidator::with_limits(
+            &server.issuer,
+            "client-123",
+            std::time::Duration::from_secs(60),
+            std::time::Duration::from_secs(60),
+        );
+        let now = std::time::Instant::now();
+        validator.seed_cache(vec![(Some("old".into()), dummy_decoding_key())], now);
+        validator.seed_last_refresh(now);
+
+        let token = sign_rs256_token(&server.issuer, "client-123", Some("unknown"), NEW_PEM);
+        let err = validator
+            .validate_token(&token)
+            .await
+            .expect_err("unknown kid inside throttle window must fail");
+        assert_eq!(err, "no matching JWK found for token");
+        assert_eq!(
+            server.hits(),
+            0,
+            "unknown kid inside throttle window must not refetch"
+        );
+    }
+
+    #[tokio::test]
+    async fn unknown_kid_after_throttle_window_refetches() {
+        let server = LocalJwks::start(jwks_for("old", OLD_N)).await;
+        let validator = JwtValidator::with_limits(
+            &server.issuer,
+            "client-123",
+            std::time::Duration::from_secs(60),
+            std::time::Duration::from_secs(60),
+        );
+        let now = std::time::Instant::now();
+        validator.seed_cache(vec![(Some("old".into()), dummy_decoding_key())], now);
+        validator.seed_last_refresh(now - std::time::Duration::from_secs(61));
+
+        server.set(jwks_for("new", NEW_N));
+        let token = sign_rs256_token(&server.issuer, "client-123", Some("new"), NEW_PEM);
+        let claims = validator
+            .validate_token(&token)
+            .await
+            .expect("unknown kid after throttle window should refetch and validate");
+        assert_eq!(claims.sub, "user-1");
+        assert_eq!(
+            server.hits(),
+            1,
+            "expired throttle window must allow exactly one refetch"
+        );
+    }
+
+    #[tokio::test]
+    async fn ttl_expiry_bypasses_throttle() {
+        let server = LocalJwks::start(jwks_for("old", OLD_N)).await;
+        let validator = JwtValidator::with_limits(
+            &server.issuer,
+            "client-123",
+            std::time::Duration::from_secs(0),
+            std::time::Duration::from_secs(60),
+        );
+        let now = std::time::Instant::now();
+        validator.seed_cache(vec![(Some("old".into()), dummy_decoding_key())], now);
+        validator.seed_last_refresh(now);
+
+        let token = sign_rs256_token(&server.issuer, "client-123", Some("old"), OLD_PEM);
+        let claims = validator
+            .validate_token(&token)
+            .await
+            .expect("TTL expiry must bypass the throttle window and refetch");
+        assert_eq!(claims.sub, "user-1");
+        assert_eq!(
+            server.hits(),
+            1,
+            "TTL expiry must trigger exactly one refetch despite throttle window"
+        );
+    }
+
+    #[tokio::test]
+    async fn startup_fetch_does_not_arm_throttle() {
+        let server = LocalJwks::start(jwks_for("old", OLD_N)).await;
+        let validator = JwtValidator::with_limits(
+            &server.issuer,
+            "client-123",
+            std::time::Duration::from_secs(60),
+            std::time::Duration::from_secs(60),
+        );
+        validator.fetch_jwks().await.expect("initial fetch");
+        assert_eq!(server.hits(), 1);
+
+        server.set(jwks_for("new", NEW_N));
+        let token = sign_rs256_token(&server.issuer, "client-123", Some("new"), NEW_PEM);
+        let claims = validator
+            .validate_token(&token)
+            .await
+            .expect("startup fetch must not arm the throttle window");
+        assert_eq!(claims.sub, "user-1");
+        assert_eq!(
+            server.hits(),
+            2,
+            "first unknown kid after startup fetch must refetch exactly once"
+        );
     }
 }
