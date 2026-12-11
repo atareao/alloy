@@ -1,4 +1,13 @@
 # Changelog
+## [0.36.7] - 2026-12-11
+
+### Documentation
+
+- *(openspec)* Archivar change deps-serde-json-security
+
+### Other
+
+- *(backend)* Subir serde_json a 1.0.157 (RUSTSEC)
 ## [0.36.6] - 2026-12-11
 
 ### Bug Fixes
@@ -14,6 +23,10 @@
 - *(plans)* Archivar PLAN-055 (jwks key rotation) (#304)
 - *(openspec)* Archivar change jwks-ttl-rotation-test
 - *(openspec)* Archivar change jwks-refetch-rate-limit
+
+### Miscellaneous Tasks
+
+- Release v0.36.6
 
 ### Testing
 
