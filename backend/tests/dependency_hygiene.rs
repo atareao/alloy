@@ -12,6 +12,12 @@
 
 use std::fs;
 
+/// Lee el `Cargo.lock` del crate bajo test (`backend/`).
+fn read_lockfile() -> String {
+    fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.lock"))
+        .expect("no se pudo leer backend/Cargo.lock")
+}
+
 /// Lee el `Cargo.toml` del crate bajo test (`backend/`).
 fn read_manifest() -> String {
     fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))
@@ -330,16 +336,40 @@ fn version_at_least_compares_semver_components() {
     assert!(!version_at_least("1.0.156-beta.1", "1.0.157"));
 }
 
+/// Afirma que un crate en el lockfile cumple la versión mínima requerida.
+///
+/// # Panics
+/// - Si el crate no está presente en el lockfile.
+/// - Si la versión del crate es menor que `minimum`.
+fn assert_lockfile_at_least(lock: &str, krate: &str, minimum: &str) {
+    let version = lockfile_package_version(lock, krate)
+        .unwrap_or_else(|| panic!("Cargo.lock debe contener el crate `{krate}`"));
+    assert!(
+        version_at_least(&version, minimum),
+        "El lockfile fija `{krate} {version}` < `{minimum}` (versión yanked o insegura)"
+    );
+}
+
 /// Requirement (change `deps-serde-json-security`): `serde_json` MUST estar
 /// parcheado frente a RUSTSEC-2026-0650. La versión mínima segura es 1.0.157.
 #[test]
 fn serde_json_lockfile_is_patched() {
-    let lock = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.lock"))
-        .expect("no se pudo leer backend/Cargo.lock");
-    let v =
-        lockfile_package_version(&lock, "serde_json").expect("Cargo.lock debe contener serde_json");
-    assert!(
-        version_at_least(&v, "1.0.157"),
-        "serde_json {v} < 1.0.157 (RUSTSEC-2026-0650)"
-    );
+    let lock = read_lockfile();
+    assert_lockfile_at_least(&lock, "serde_json", "1.0.157");
+}
+
+/// Requirement (change `deps-rust-hygiene-2026-12`): El lockfile MUST NOT fijar
+/// versiones yanked. `serde` 1.0.229 fue yanked; la versión segura mínima es 1.0.230.
+#[test]
+fn serde_lockfile_is_not_yanked() {
+    let lock = read_lockfile();
+    assert_lockfile_at_least(&lock, "serde", "1.0.230");
+}
+
+/// Requirement (change `deps-rust-hygiene-2026-12`): El lockfile MUST NOT fijar
+/// versiones yanked. `ecdsa` 0.17.0 fue yanked; la versión segura mínima es 0.17.1.
+#[test]
+fn ecdsa_lockfile_is_not_yanked() {
+    let lock = read_lockfile();
+    assert_lockfile_at_least(&lock, "ecdsa", "0.17.1");
 }
