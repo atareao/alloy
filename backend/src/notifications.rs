@@ -178,7 +178,7 @@ pub async fn notify_webhook(
         "event": "container_status",
         "container": container,
         "status": status,
-        "timestamp": chrono::Utc::now().to_rfc3339(),
+        "timestamp": jiff::Timestamp::now().to_string(),
         "source": "alloy"
     });
     match http_client().post(url).json(&body).send().await {
@@ -315,7 +315,7 @@ pub async fn notify_valet(
         "metadata": {
             "container": container,
             "status": status,
-            "timestamp": chrono::Utc::now().to_rfc3339()
+            "timestamp": jiff::Timestamp::now().to_string()
         }
     });
     match http_client()

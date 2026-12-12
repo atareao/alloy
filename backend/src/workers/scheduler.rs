@@ -2,7 +2,6 @@ use bollard::{
     query_parameters::{InspectContainerOptions, ListContainersOptions},
     Docker,
 };
-use chrono::Timelike;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -51,19 +50,33 @@ pub async fn update_check_worker(
         if !enabled {
             continue;
         }
-        let now = crate::timezone::now();
-        let now_rounded = now
-            .with_second(0)
-            .and_then(|d| d.with_nanosecond(0))
-            .unwrap_or(now);
         let expr = format!("0 {}", cron);
-        let should_run = match expr.parse::<cron::Schedule>() {
-            Ok(schedule) => schedule.includes(now_rounded),
+        // Mismo parser DOM∧DOW que el resto de la app (ver
+        // `crate::timezone::parse_cron`): con DOM y DOW ambos restringidos se
+        // exige coincidencia doble (AND), como hacía `cron` 0.17.
+        let cron_croner: croner::Cron = match crate::timezone::parse_cron(&expr) {
+            Ok(c) => c,
             Err(e) => {
+                // Cron inválido → NO ejecutar este ciclo (semántica original
+                // con `cron` 0.17: warn + `should_run = false` + continue).
+                // Nunca un patrón por defecto que dispare cada minuto.
                 tracing::warn!("update_check: cron inválido '{}': {}", cron, e);
-                false
+                continue;
             }
         };
+        // ZonedDateTime en la zona configurada. Se trunca al minuto para que la
+        // comparación con la expresión cron (segundos=0) sea estable dentro del
+        // tick de 60s (mismo criterio que `with_second(0)` antes de la migración).
+        let now_jiff = crate::timezone::now_zoned();
+        let now_jiff = now_jiff
+            .round(
+                jiff::ZonedDateTimeRound::new()
+                    .smallest(jiff::Unit::Minute)
+                    .mode(jiff::RoundMode::Trunc),
+            )
+            .unwrap_or(now_jiff);
+        // croner::Cron::is_time_matching chequea si la hora actual coincide con el patrón
+        let should_run = matches!(cron_croner.is_time_matching(&now_jiff), Ok(true));
         if !should_run {
             continue;
         }
@@ -1139,12 +1152,17 @@ async fn load_last_remote_digest_map(db_pool: &DbPool) -> HashMap<String, String
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::{Local, TimeZone};
 
-    fn match_cron(cron: &str, dt: &chrono::DateTime<Local>) -> bool {
+    fn match_cron(cron: &str, dt: &jiff::ZonedDateTime) -> bool {
         let expr = format!("0 {}", cron);
-        match expr.parse::<cron::Schedule>() {
-            Ok(schedule) => schedule.includes(dt.to_utc()),
+        // Igual que el worker: parser con `dom_and_dow(true)` vía el helper
+        // único de `timezone`, para que el test caracterice la semántica real.
+        match crate::timezone::parse_cron(&expr) {
+            Ok(croner_cron) => match croner_cron.is_time_matching(dt) {
+                Ok(true) => true,
+                Ok(false) => false,
+                Err(_) => false,
+            },
             Err(e) => {
                 tracing::warn!("Invalid cron expression '{}': {}", cron, e);
                 false
@@ -1152,98 +1170,151 @@ mod tests {
         }
     }
 
+    // Helper to create a ZonedDateTime in UTC
+    fn utc_dt(
+        year: i32,
+        month: i8,
+        day: i8,
+        hour: i8,
+        minute: i8,
+        second: i8,
+    ) -> jiff::ZonedDateTime {
+        jiff::civil::date(year as i16, month, day)
+            .at(hour, minute, second, 0)
+            .in_tz("UTC")
+            .unwrap_or_else(|_| jiff::ZonedDateTime::now())
+    }
+
+    // Helper to create a ZonedDateTime in system timezone (UTC for tests)
+    fn local_dt(
+        year: i32,
+        month: i8,
+        day: i8,
+        hour: i8,
+        minute: i8,
+        second: i8,
+    ) -> jiff::ZonedDateTime {
+        utc_dt(year, month, day, hour, minute, second)
+    }
+
     #[test]
     fn test_match_cron_every_minute() {
-        let dt = Local.with_ymd_and_hms(2024, 1, 1, 12, 0, 0).unwrap();
+        let dt = local_dt(2024, 1, 1, 12, 0, 0);
         assert!(match_cron("* * * * *", &dt));
     }
 
     #[test]
     fn test_match_cron_specific_minute() {
-        let dt = Local.with_ymd_and_hms(2024, 1, 1, 12, 30, 0).unwrap();
+        let dt = local_dt(2024, 1, 1, 12, 30, 0);
         assert!(match_cron("30 * * * *", &dt));
     }
 
     #[test]
     fn test_match_cron_wrong_minute() {
-        let dt = Local.with_ymd_and_hms(2024, 1, 1, 12, 15, 0).unwrap();
+        let dt = local_dt(2024, 1, 1, 12, 15, 0);
         assert!(!match_cron("0 * * * *", &dt));
     }
 
     #[test]
     fn test_match_cron_invalid_expression() {
-        let dt = Local::now();
+        let dt = jiff::ZonedDateTime::now().with_time_zone(jiff::tz::TimeZone::UTC);
         assert!(!match_cron("invalid", &dt));
     }
 
     #[test]
     fn test_match_cron_empty() {
-        let dt = Local::now();
+        let dt = jiff::ZonedDateTime::now().with_time_zone(jiff::tz::TimeZone::UTC);
         assert!(!match_cron("", &dt));
     }
 
     #[test]
     fn test_match_cron_every_5_minutes_first() {
-        let dt = Local.with_ymd_and_hms(2024, 1, 1, 12, 0, 0).unwrap();
+        let dt = local_dt(2024, 1, 1, 12, 0, 0);
         assert!(match_cron("*/5 * * * *", &dt));
     }
 
     #[test]
     fn test_match_cron_every_5_minutes_fifth() {
-        let dt = Local.with_ymd_and_hms(2024, 1, 1, 12, 5, 0).unwrap();
+        let dt = local_dt(2024, 1, 1, 12, 5, 0);
         assert!(match_cron("*/5 * * * *", &dt));
     }
 
     #[test]
     fn test_match_cron_every_5_minutes_wrong() {
-        let dt = Local.with_ymd_and_hms(2024, 1, 1, 12, 3, 0).unwrap();
+        let dt = local_dt(2024, 1, 1, 12, 3, 0);
         assert!(!match_cron("*/5 * * * *", &dt));
     }
 
     #[test]
     fn test_match_cron_specific_hour() {
-        let dt_utc = chrono::Utc.with_ymd_and_hms(2024, 1, 1, 3, 0, 0).unwrap();
-        let dt: chrono::DateTime<Local> = dt_utc.with_timezone(&Local);
+        let dt_utc = utc_dt(2024, 1, 1, 3, 0, 0);
+        // dt is already in UTC, for test purposes this matches
+        let dt = dt_utc;
         assert!(match_cron("0 3 * * *", &dt));
     }
 
     #[test]
     fn test_match_cron_wrong_hour() {
-        let dt_utc = chrono::Utc.with_ymd_and_hms(2024, 1, 1, 4, 0, 0).unwrap();
-        let dt: chrono::DateTime<Local> = dt_utc.with_timezone(&Local);
+        let dt_utc = utc_dt(2024, 1, 1, 4, 0, 0);
+        let dt = dt_utc;
         assert!(!match_cron("0 3 * * *", &dt));
     }
 
     #[test]
     fn test_match_cron_daily_at_midnight() {
-        let dt_utc = chrono::Utc.with_ymd_and_hms(2024, 6, 15, 0, 0, 0).unwrap();
-        let dt: chrono::DateTime<Local> = dt_utc.with_timezone(&Local);
+        let dt_utc = utc_dt(2024, 6, 15, 0, 0, 0);
+        let dt = dt_utc;
         assert!(match_cron("0 0 * * *", &dt));
     }
 
     #[test]
     fn test_match_cron_range_hours() {
-        let dt = Local.with_ymd_and_hms(2024, 1, 1, 12, 0, 0).unwrap();
+        let dt = local_dt(2024, 1, 1, 12, 0, 0);
         assert!(match_cron("0 9-17 * * *", &dt));
     }
 
     #[test]
     fn test_match_cron_outside_range_hours() {
-        let dt = Local.with_ymd_and_hms(2024, 1, 1, 20, 0, 0).unwrap();
+        let dt = local_dt(2024, 1, 1, 20, 0, 0);
         assert!(!match_cron("0 9-17 * * *", &dt));
     }
 
     #[test]
     fn test_match_cron_weekly() {
-        let dt_utc = chrono::Utc.with_ymd_and_hms(2024, 1, 7, 0, 0, 0).unwrap();
-        let dt: chrono::DateTime<Local> = dt_utc.with_timezone(&Local);
+        let dt_utc = utc_dt(2024, 1, 7, 0, 0, 0);
+        let dt = dt_utc;
         let _ = match_cron("0 0 * * 0", &dt);
     }
 
     #[test]
     fn test_match_cron_not_weekly() {
-        let dt = Local.with_ymd_and_hms(2024, 1, 8, 0, 0, 0).unwrap();
+        let dt = local_dt(2024, 1, 8, 0, 0, 0);
         let _ = match_cron("0 0 * * 0", &dt);
+    }
+
+    // ── Semántica DOM∧DOW (spec backend/time): `0 6 13 * 1` exige día 13
+    // Y lunes a la vez, como hacía `cron` 0.17. El parser por defecto de
+    // croner aplicaría OR y estas dos primeras fechas coincidirían.
+
+    #[test]
+    fn test_match_cron_dom_and_dow_day13_not_monday_no_match() {
+        // 2024-01-13 es sábado: día 13, pero no lunes.
+        let dt = utc_dt(2024, 1, 13, 6, 0, 0);
+        assert!(!match_cron("0 6 13 * 1", &dt));
+    }
+
+    #[test]
+    fn test_match_cron_dom_and_dow_monday_not_day13_no_match() {
+        // 2024-01-08 es lunes: DOW=1, pero no día 13.
+        let dt = utc_dt(2024, 1, 8, 6, 0, 0);
+        assert!(!match_cron("0 6 13 * 1", &dt));
+    }
+
+    #[test]
+    fn test_match_cron_dom_and_dow_day13_and_monday_match() {
+        // 2024-05-13 es lunes día 13.
+        let dt = utc_dt(2024, 5, 13, 6, 0, 0);
+        assert!(match_cron("0 6 13 * 1", &dt));
     }
 
     // ── Deduplicación por imagen (update-check-robustness) ──
