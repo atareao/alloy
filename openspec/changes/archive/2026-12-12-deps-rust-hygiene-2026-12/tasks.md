@@ -11,4 +11,4 @@
 ## Verificación
 - [x] `cargo test` (787 + 6), clippy `-D warnings` y fmt limpios.
 - [x] `cargo audit` sin yanked; quedan chrono/chrono-tz/unsafe-libyaml (#316/#317).
-- [ ] Commit → PR → merge → archive → release `v0.36.8`.
+- [x] Commit → PR #318 → merge → archive → release `v0.36.8` publicada.
