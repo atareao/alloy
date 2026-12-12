@@ -6,7 +6,6 @@ use axum::{
     routing::get,
     Router,
 };
-use chrono::Utc;
 use cookie::{Cookie, SameSite};
 use jsonwebtoken::{encode, DecodingKey, EncodingKey, Header};
 use serde_json::json;
@@ -181,7 +180,7 @@ async fn auth_callback(
     };
 
     // Create session token (signed JWT cookie)
-    let now = Utc::now().timestamp() as usize;
+    let now = jiff::Timestamp::now().as_second() as usize;
     let max_duration_secs = (config.session_max_duration_hours() * 3600) as usize;
     let key = session_encoding_key(&keys)?;
     let session_token = encode(
@@ -231,7 +230,7 @@ async fn auth_me(
                 .map_err(|_| Box::new(unauthorized_json(false, "Invalid session token")))?;
 
         let claims = data.claims;
-        let now = Utc::now().timestamp() as usize;
+        let now = jiff::Timestamp::now().as_second() as usize;
 
         // Check idle timeout
         let idle_elapsed = now.saturating_sub(claims.last_active);
@@ -388,7 +387,7 @@ fn session_encoding_key(keys: &SessionKeys) -> Result<&EncodingKey, Response> {
 
 /// Issue an ephemeral SSE ticket for `sub`, signed with the session key.
 fn issue_sse_ticket(sub: &str, key: &EncodingKey) -> Result<String, jsonwebtoken::errors::Error> {
-    let now = Utc::now().timestamp() as usize;
+    let now = jiff::Timestamp::now().as_second() as usize;
     let claims = SseTicketClaims {
         sub: sub.to_string(),
         purpose: SSE_TICKET_PURPOSE.to_string(),
@@ -468,7 +467,7 @@ pub async fn auth_middleware(
             return Err(Box::new(unauthorized_json(false, "Invalid session token")));
         }
 
-        let now = Utc::now().timestamp() as usize;
+        let now = jiff::Timestamp::now().as_second() as usize;
 
         // Check max session duration (since login)
         let session_elapsed = now.saturating_sub(claims.iat);
@@ -625,7 +624,7 @@ pub async fn auth_middleware(
 
     // Sliding session: if more than half the idle timeout has elapsed,
     // refresh the session cookie with a new `last_active` timestamp.
-    let now = Utc::now().timestamp() as usize;
+    let now = jiff::Timestamp::now().as_second() as usize;
     let sliding_threshold = (idle_timeout_secs as usize) / 2;
     if now.saturating_sub(claims.last_active) > sliding_threshold {
         let remaining_secs =
@@ -823,7 +822,7 @@ pub fn routes() -> Router<AppState> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::{Duration, Utc};
+    use jiff::Timestamp;
 
     // ── Cookie de sesión: flag Secure (change backend-hardening) ──
 
@@ -895,15 +894,15 @@ mod tests {
 
     // ── SessionClaims helpers ────────────────────────────────
 
-    fn make_claims(exp_offset: chrono::Duration) -> SessionClaims {
-        let now = Utc::now().timestamp() as usize;
+    fn make_claims(exp_offset_seconds: i64) -> SessionClaims {
+        let now = Timestamp::now().as_second();
         SessionClaims {
             sub: "test_user".into(),
             name: "Test User".into(),
             email: "test@example.com".into(),
-            iat: now,
-            last_active: now,
-            exp: (Utc::now() + exp_offset).timestamp() as usize,
+            iat: now as usize,
+            last_active: now as usize,
+            exp: (now + exp_offset_seconds) as usize,
             purpose: None,
         }
     }
@@ -912,7 +911,7 @@ mod tests {
 
     #[test]
     fn test_session_token_roundtrip() {
-        let claims = make_claims(Duration::hours(1));
+        let claims = make_claims(3600);
         let secret = "test_secret_key_12345";
         let token = encode(
             &Header::default(),
@@ -937,7 +936,7 @@ mod tests {
 
     #[test]
     fn test_session_token_invalid_secret() {
-        let claims = make_claims(Duration::hours(1));
+        let claims = make_claims(3600);
         let token = encode(
             &Header::default(),
             &claims,
@@ -955,8 +954,8 @@ mod tests {
     #[test]
     fn test_session_token_expired() {
         let claims = SessionClaims {
-            exp: (Utc::now() - Duration::hours(1)).timestamp() as usize,
-            ..make_claims(Duration::hours(1))
+            exp: (jiff::Timestamp::now().as_second() - 3600) as usize,
+            ..make_claims(3600)
         };
         let token = encode(
             &Header::default(),
@@ -978,9 +977,9 @@ mod tests {
             sub: "abc-123".into(),
             name: "John Doe".into(),
             email: "john@example.com".into(),
-            iat: Utc::now().timestamp() as usize,
-            last_active: Utc::now().timestamp() as usize,
-            exp: (Utc::now() + Duration::hours(1)).timestamp() as usize,
+            iat: jiff::Timestamp::now().as_second() as usize,
+            last_active: jiff::Timestamp::now().as_second() as usize,
+            exp: (jiff::Timestamp::now().as_second() + 3600) as usize,
             purpose: None,
         };
         let secret = "my_secret";
@@ -1001,7 +1000,7 @@ mod tests {
         assert_eq!(decoded.claims.sub, "abc-123");
         assert_eq!(decoded.claims.name, "John Doe");
         assert_eq!(decoded.claims.email, "john@example.com");
-        assert!(decoded.claims.exp > (Utc::now().timestamp() as usize));
+        assert!(decoded.claims.exp > (jiff::Timestamp::now().as_second() as usize));
     }
 
     #[test]
@@ -1015,7 +1014,7 @@ mod tests {
     #[test]
     fn test_auth_me_extract_from_cookie_header() {
         let secret = "test_secret_for_me_handler";
-        let claims = make_claims(Duration::hours(1));
+        let claims = make_claims(3600);
         let token = encode(
             &Header::default(),
             &claims,
@@ -1074,8 +1073,8 @@ mod tests {
     fn test_auth_me_extract_expired_token() {
         let secret = "expired_secret_test";
         let claims = SessionClaims {
-            exp: (Utc::now() - Duration::hours(1)).timestamp() as usize,
-            ..make_claims(Duration::hours(1))
+            exp: (jiff::Timestamp::now().as_second() - 3600) as usize,
+            ..make_claims(3600)
         };
         let token = encode(
             &Header::default(),
@@ -1104,7 +1103,7 @@ mod tests {
 
     #[test]
     fn test_auth_me_different_secret_returns_none() {
-        let claims = make_claims(Duration::hours(1));
+        let claims = make_claims(3600);
         let token = encode(
             &Header::default(),
             &claims,
@@ -1136,7 +1135,7 @@ mod tests {
     #[test]
     fn test_auth_me_active_session_returns_authenticated() {
         let secret = "test_secret";
-        let now = Utc::now().timestamp() as usize;
+        let now = jiff::Timestamp::now().as_second() as usize;
         let claims = SessionClaims {
             sub: "user".into(),
             name: "U".into(),
@@ -1169,7 +1168,7 @@ mod tests {
                 ))
             })?;
             let c = data.claims;
-            let now = Utc::now().timestamp() as usize;
+            let now = jiff::Timestamp::now().as_second() as usize;
 
             let idle_elapsed = now.saturating_sub(c.last_active);
             if idle_elapsed > idle_timeout_secs as usize {
@@ -1213,7 +1212,7 @@ mod tests {
     #[tokio::test]
     async fn test_auth_me_future_timestamps_does_not_panic() {
         let secret = "test_secret";
-        let now = Utc::now().timestamp() as usize;
+        let now = jiff::Timestamp::now().as_second() as usize;
         let claims = SessionClaims {
             sub: "user".into(),
             name: "U".into(),
@@ -1266,7 +1265,7 @@ mod tests {
     #[test]
     fn test_auth_me_idle_timeout_rejected() {
         let secret = "test_secret";
-        let now = Utc::now().timestamp() as usize;
+        let now = jiff::Timestamp::now().as_second() as usize;
         let claims = SessionClaims {
             sub: "user".into(),
             name: "U".into(),
@@ -1299,7 +1298,7 @@ mod tests {
                 ))
             })?;
             let c = data.claims;
-            let now = Utc::now().timestamp() as usize;
+            let now = jiff::Timestamp::now().as_second() as usize;
 
             let idle_elapsed = now.saturating_sub(c.last_active);
             if idle_elapsed > idle_timeout_secs as usize {
@@ -1329,7 +1328,7 @@ mod tests {
     #[test]
     fn test_auth_me_max_duration_rejected() {
         let secret = "test_secret";
-        let now = Utc::now().timestamp() as usize;
+        let now = jiff::Timestamp::now().as_second() as usize;
         let claims = SessionClaims {
             sub: "user".into(),
             name: "U".into(),
@@ -1362,7 +1361,7 @@ mod tests {
                 ))
             })?;
             let c = data.claims;
-            let now = Utc::now().timestamp() as usize;
+            let now = jiff::Timestamp::now().as_second() as usize;
 
             let idle_elapsed = now.saturating_sub(c.last_active);
             if idle_elapsed > idle_timeout_secs as usize {
@@ -1408,7 +1407,7 @@ mod tests {
                 ))
             })?;
             let c = data.claims;
-            let now = Utc::now().timestamp() as usize;
+            let now = jiff::Timestamp::now().as_second() as usize;
 
             let idle_elapsed = now.saturating_sub(c.last_active);
             if idle_elapsed > idle_timeout_secs as usize {
@@ -1481,14 +1480,14 @@ mod tests {
 
     #[test]
     fn test_session_token_roundtrip_with_special_chars() {
-        let now = Utc::now().timestamp() as usize;
+        let now = jiff::Timestamp::now().as_second() as usize;
         let claims = SessionClaims {
             sub: "user|with|pipes".into(),
             name: "José María".into(),
             email: "test+alias@example.com".into(),
             iat: now,
             last_active: now,
-            exp: (Utc::now() + Duration::hours(1)).timestamp() as usize,
+            exp: (jiff::Timestamp::now().as_second() + 3600) as usize,
             purpose: None,
         };
         let secret = "s3cr3t_k3y!@#$%";
@@ -1518,7 +1517,7 @@ mod tests {
     #[test]
     fn test_session_idle_timeout_rejection() {
         let idle_timeout_secs: u64 = 30;
-        let now = Utc::now().timestamp() as usize;
+        let now = jiff::Timestamp::now().as_second() as usize;
         let claims = SessionClaims {
             sub: "user".into(),
             name: "U".into(),
@@ -1543,7 +1542,7 @@ mod tests {
         )
         .expect("should verify");
 
-        let idle_elapsed = Utc::now().timestamp() as usize - decoded.claims.last_active;
+        let idle_elapsed = jiff::Timestamp::now().as_second() as usize - decoded.claims.last_active;
         assert!(
             idle_elapsed > idle_timeout_secs as usize,
             "idle_elapsed={} should exceed timeout={}",
@@ -1555,7 +1554,7 @@ mod tests {
     #[test]
     fn test_session_max_duration_rejection() {
         let max_duration_secs: u64 = 3600;
-        let now = Utc::now().timestamp() as usize;
+        let now = jiff::Timestamp::now().as_second() as usize;
         let claims = SessionClaims {
             sub: "user".into(),
             name: "U".into(),
@@ -1580,7 +1579,7 @@ mod tests {
         )
         .expect("should verify");
 
-        let session_elapsed = Utc::now().timestamp() as usize - decoded.claims.iat;
+        let session_elapsed = jiff::Timestamp::now().as_second() as usize - decoded.claims.iat;
         assert!(
             session_elapsed > max_duration_secs as usize,
             "session_elapsed={} should exceed max={}",
@@ -1591,7 +1590,7 @@ mod tests {
 
     #[test]
     fn test_session_iat_and_last_active_present() {
-        let now = Utc::now().timestamp() as usize;
+        let now = jiff::Timestamp::now().as_second() as usize;
         let claims = SessionClaims {
             sub: "user".into(),
             name: "U".into(),
@@ -1608,7 +1607,7 @@ mod tests {
 
     #[test]
     fn test_session_sliding_window_refresh_updates_last_active() {
-        let now = Utc::now().timestamp() as usize;
+        let now = jiff::Timestamp::now().as_second() as usize;
         let original = SessionClaims {
             sub: "user".into(),
             name: "U".into(),
@@ -1633,7 +1632,7 @@ mod tests {
 
     #[test]
     fn test_session_iat_never_changes_on_refresh() {
-        let now = Utc::now().timestamp() as usize;
+        let now = jiff::Timestamp::now().as_second() as usize;
         let original = SessionClaims {
             sub: "user".into(),
             name: "U".into(),
@@ -1647,7 +1646,7 @@ mod tests {
         let mut claims = original.clone();
         for _ in 0..5 {
             claims = SessionClaims {
-                last_active: Utc::now().timestamp() as usize,
+                last_active: jiff::Timestamp::now().as_second() as usize,
                 ..claims
             };
             assert_eq!(claims.iat, original.iat);
@@ -1663,7 +1662,7 @@ mod tests {
     /// Helper: create a session token whose `last_active` is past the
     /// sliding threshold so that the middleware will attempt a refresh.
     fn make_session_token_for_sliding(secret: &str, idle_timeout_minutes: u64) -> (String, String) {
-        let now = Utc::now().timestamp() as usize;
+        let now = jiff::Timestamp::now().as_second() as usize;
         let sliding_threshold = (idle_timeout_minutes * 60 / 2) as usize;
         let claims = SessionClaims {
             sub: "sse_test_user".into(),
@@ -1894,7 +1893,7 @@ mod tests {
         };
 
         // `iat`, `last_active` y `exp` diez minutos en el futuro.
-        let future = Utc::now().timestamp() as usize + 600;
+        let future = jiff::Timestamp::now().as_second() as usize + 600;
         let claims = SessionClaims {
             sub: "future_test_user".into(),
             name: "Future Test".into(),
@@ -2127,7 +2126,7 @@ mod tests {
     }
 
     fn make_sse_session_token(secret: &str, sub: &str) -> String {
-        let now = Utc::now().timestamp() as usize;
+        let now = jiff::Timestamp::now().as_second() as usize;
         let claims = SessionClaims {
             sub: sub.into(),
             name: "SSE User".into(),
@@ -2151,7 +2150,7 @@ mod tests {
         purpose: &str,
         exp_offset_secs: i64,
     ) -> String {
-        let now = Utc::now().timestamp();
+        let now = jiff::Timestamp::now().as_second();
         let claims = SseTicketClaims {
             sub: sub.into(),
             purpose: purpose.into(),
@@ -2171,7 +2170,7 @@ mod tests {
     }
 
     fn make_sse_session_token_expired(secret: &str) -> String {
-        let now = Utc::now().timestamp() as usize;
+        let now = jiff::Timestamp::now().as_second() as usize;
         let claims = SessionClaims {
             sub: "expired-user".into(),
             name: "Expired User".into(),
@@ -2481,7 +2480,7 @@ mod tests {
     #[tokio::test]
     async fn test_session_claims_with_purpose_are_rejected() {
         let secret = "sse_purpose_secret";
-        let now = Utc::now().timestamp() as usize;
+        let now = jiff::Timestamp::now().as_second() as usize;
         let claims = SessionClaims {
             sub: "user-1".into(),
             name: "SSE User".into(),

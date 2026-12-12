@@ -46,15 +46,8 @@ fn compute_next_run(cron_expr: &str) -> Option<String> {
     if cron_expr.is_empty() {
         return None;
     }
-    let schedule = format!("0 {}", cron_expr).parse::<cron::Schedule>().ok()?;
-    let now = crate::timezone::now();
-    Some(
-        schedule
-            .upcoming(now.timezone())
-            .next()?
-            .format("%Y-%m-%dT%H:%M:%S%:z")
-            .to_string(),
-    )
+    // Usar la función central de timezone que ya maneja jiff/croner
+    crate::timezone::next_cron_time(cron_expr)
 }
 
 async fn put_update_check_config_h(
@@ -234,7 +227,7 @@ async fn export_config_h(
     redacted.webhook_url = None;
     Ok(Json(serde_json::json!({
         "version": 1,
-        "exported_at": chrono::Local::now().format("%Y-%m-%dT%H:%M:%S").to_string(),
+        "exported_at": crate::timezone::now_local_formatted(),
         "settings": redacted,
         "update_history": *hist,
     })))
