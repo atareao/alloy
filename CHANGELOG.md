@@ -1,10 +1,24 @@
 # Changelog
+## [0.36.10] - 2026-12-12
+
+### Documentation
+
+- *(openspec)* Proposal migración serde_yaml_ng → serde-saphyr (#317)
+- *(openspec)* Archivar change serde-saphyr y plan 061 (#317)
+
+### Refactor
+
+- *(yaml)* Migrar serde_yaml_ng → serde-saphyr (#317)
 ## [0.36.9] - 2026-12-12
 
 ### Documentation
 
 - *(openspec)* Marcar release v0.36.8 en tasks archivadas (#315) (#320)
 - *(openspec)* Archivar change migrate-chrono-to-jiff y PLAN-060 (#316) (#322)
+
+### Miscellaneous Tasks
+
+- Release v0.36.9
 
 ### Refactor
 
