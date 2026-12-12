@@ -1,7 +1,6 @@
 use crate::db::DbPool;
 use crate::models::*;
 use crate::notifications::notify_all;
-use chrono::Local;
 use std::sync::Arc;
 use tokio::sync::{broadcast, Mutex};
 
@@ -12,7 +11,7 @@ pub async fn notify_update_complete(
     container: &str,
     status: &str,
 ) {
-    let ts = Local::now().format("%H:%M:%S").to_string();
+    let ts = jiff::ZonedDateTime::now().strftime("%H:%M:%S").to_string();
     let _ = notif_tx.send(NotifEvent {
         container: container.to_string(),
         status: format!("{} ✅", status),

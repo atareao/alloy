@@ -512,16 +512,16 @@ mod tests {
 
     /// Session token válido firmado con `secret`, para atravesar `auth_middleware`.
     fn hardening_session_token(secret: &str) -> String {
-        use chrono::Utc;
+        use jiff::Timestamp;
         use jsonwebtoken::{encode, EncodingKey, Header};
-        let now = Utc::now().timestamp() as usize;
+        let now = Timestamp::now().as_second();
         let claims = SessionClaims {
             sub: "test-user".into(),
             name: "Test User".into(),
             email: "test@example.com".into(),
-            iat: now,
-            last_active: now,
-            exp: now + 3600,
+            iat: now as usize,
+            last_active: now as usize,
+            exp: (now + 3600) as usize,
             purpose: None,
         };
         encode(
