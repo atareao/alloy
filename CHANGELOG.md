@@ -1,5 +1,19 @@
 # Changelog
+## [0.36.9] - 2026-12-12
+
+### Documentation
+
+- *(openspec)* Marcar release v0.36.8 en tasks archivadas (#315) (#320)
+- *(openspec)* Archivar change migrate-chrono-to-jiff y PLAN-060 (#316) (#322)
+
+### Refactor
+
+- *(deps)* Migrar chrono/chrono-tz/cron a jiff/croner (#321)
 ## [0.36.8] - 2026-12-12
+
+### Miscellaneous Tasks
+
+- Release v0.36.8
 
 ### Other
 
