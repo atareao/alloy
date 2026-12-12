@@ -1,9 +1,18 @@
 # Changelog
+## [0.36.8] - 2026-12-12
+
+### Other
+
+- *(backend)* Eliminar crates yanked y actualizar chrono (#318)
 ## [0.36.7] - 2026-12-11
 
 ### Documentation
 
 - *(openspec)* Archivar change deps-serde-json-security
+
+### Miscellaneous Tasks
+
+- Release v0.36.7
 
 ### Other
 

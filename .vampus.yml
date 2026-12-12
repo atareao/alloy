@@ -1,4 +1,4 @@
-current_version: 0.36.7
+current_version: 0.36.8
 replaces:
   - file: backend/Cargo.toml
     pattern: ^version\s*=\s*"{{current_version}}"$
