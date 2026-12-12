@@ -28,7 +28,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
+use serde::{de, Deserialize, Deserializer, Serialize};
 
 use crate::models::{
     LABEL_COMPOSE_CONFIG_FILES, LABEL_COMPOSE_PROJECT, LABEL_COMPOSE_SERVICE,
@@ -201,20 +201,193 @@ pub enum ComposeConfigsError {
 
 // ── Planificación ────────────────────────────────────────────
 
+/// Opciones de parseo YAML de compose compatibles con la semántica anterior
+/// (`serde_yaml` 0.10, change `migrate-serde-yaml-to-saphyr`):
+///
+/// - `leading_zero_numbers_as_strings`: un entero con ceros a la izquierda
+///   (`0440`) se conserva como string, igual que en `serde_yaml`. Sin esta
+///   opción `serde-saphyr` lo infiere como `440.0` (float) y el enum untagged
+///   `String | u64` de `mode`/`uid`/`gid` no casaría.
+/// - `duplicate_keys: LastWins`: las claves duplicadas se quedan con la
+///   última aparición, como en el `Mapping` de `serde_yaml`. Es global: en
+///   los nombres de mapa (`configs:`/`services:`) reproduce exactamente el
+///   last-wins previo; dentro de un mapping de detalle vía enum untagged,
+///   saphyr rechaza la clave duplicada (`Parse`, fail-closed), más estricto
+///   que el DOM perezoso previo. Decisión consciente (ver docs/ y el test
+///   `paths_should_fail_closed_on_duplicate_detail_field`).
+fn compose_yaml_options() -> serde_saphyr::Options {
+    serde_saphyr::options! {
+        leading_zero_numbers_as_strings: true,
+        duplicate_keys: serde_saphyr::options::DuplicateKeyPolicy::LastWins,
+    }
+}
+
 /// Documento compose reducido a lo que necesitamos.
+///
+/// Los mapas van envueltos en `Option` porque `serde-saphyr` rechaza un
+/// mapping `configs:`/`services:` en blanco (`null` u omitido) donde
+/// `serde_yaml` aceptaba vacío; `None` se normaliza a mapa vacío (ver
+/// [`ComposeDoc::into_parts`]). Por la misma razón el valor de cada servicio
+/// es `Option<ServiceDef>`: un servicio en blanco (`web:` sin cuerpo) es un
+/// servicio presente sin entradas.
 #[derive(Debug, Deserialize, Default)]
 struct ComposeDoc {
     #[serde(default)]
-    configs: BTreeMap<String, serde_yaml::Value>,
+    configs: Option<BTreeMap<String, ConfigEntry>>,
     #[serde(default)]
+    services: Option<BTreeMap<String, Option<ServiceDef>>>,
+}
+
+impl ComposeDoc {
+    /// Normaliza el documento wire a mapas sin `Option` (en blanco = vacío).
+    fn into_parts(self) -> (BTreeMap<String, ConfigEntry>, BTreeMap<String, ServiceDef>) {
+        let configs = self.configs.unwrap_or_default();
+        let services = self
+            .services
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(name, def)| (name, def.unwrap_or_default()))
+            .collect();
+        (configs, services)
+    }
+}
+
+/// Documento ya fusionado de varios ficheros compose (last-wins por clave).
+struct MergedCompose {
+    configs: BTreeMap<String, ConfigEntry>,
     services: BTreeMap<String, ServiceDef>,
+}
+
+/// Entrada `configs:` en forma corta o larga.
+///
+/// `serde-saphyr` es tipado y no expone un `Value`, así que la entrada se
+/// modela con este enum untagged en los dos contextos donde aparece: la
+/// definición top-level (`configs: { nombre: <entrada> }`) y las entradas de
+/// cada servicio (`services.<svc>.configs: [<entrada>, …]`).
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum ConfigEntry {
+    /// Sintaxis corta: un nombre suelto (`- appconf` en un servicio, o
+    /// `simple: mi-config` en top-level).
+    Name(String),
+    /// Sintaxis larga: mapping con campos (ver [`ConfigDetail`]).
+    Detail(ConfigDetail),
+    /// Valor en blanco (`~`, `null` u omitido). `serde_yaml` lo conservaba
+    /// como `Value::Null` (ignorado en top-level, rechazado en servicio);
+    /// esta variante conserva esa semántica sin romper la deserialización.
+    Empty(()),
+}
+
+/// Detalle de una config en sintaxis larga. Top-level y servicio comparten
+/// los campos que `compose_configs` inspecciona; el resto (p. ej. `file:`,
+/// `external:`) se ignora como antes.
+///
+/// `content`/`target`/`mode`/`uid`/`gid` usan
+/// [`deserialize_present_non_null`]: ausente → `None`; presente válido →
+/// `Some`; presente `null`/`~` explícito → error de parseo (fail-closed
+/// histórico restaurado tras la auditoría del reviewer). `source` conserva
+/// el `Option` plano (ver la doc del helper).
+#[derive(Debug, Deserialize, Default)]
+struct ConfigDetail {
+    #[serde(default, deserialize_with = "deserialize_present_non_null")]
+    content: Option<String>,
+    #[serde(default)]
+    source: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_present_non_null")]
+    target: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_present_non_null")]
+    mode: Option<ModeValue>,
+    #[serde(default, deserialize_with = "deserialize_present_non_null")]
+    uid: Option<UidGid>,
+    #[serde(default, deserialize_with = "deserialize_present_non_null")]
+    gid: Option<UidGid>,
+}
+
+/// Deserializador para campos presentes pero no nulos.
+///
+/// Con `#[serde(default)]` + `Option<T>`, un `null`/`~` explícito se
+/// deserializa como `None` (igual que ausente), y perdemos el fail-closed
+/// previo (p. ej. `content: null` debe dar error, no omitirse; `mode: null`,
+/// error, no default). Este helper distingue “ausente” (no se invoca; lo
+/// resuelve `#[serde(default)]` → `None`) de “presente y válido”
+/// (`Some(T)`), y rechaza `null`/`~` explícito en `visit_none`/`visit_unit`.
+///
+/// Se aplica a `content`/`target`/`mode`/`uid`/`gid` de [`ConfigDetail`]:
+/// son los campos donde el comportamiento histórico era fail-closed ante
+/// null. `source` queda fuera a propósito: `null` → `None` ya falla al
+/// validar “sin source”, y en top-level `source: null` se ignoraba como
+/// antes. Las colecciones en blanco (`configs:`/`services:`) y servicios
+/// vacíos tampoco usan este helper: son vacíos, no errores (ver
+/// [`ComposeDoc`]).
+fn deserialize_present_non_null<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    struct Present<T>(std::marker::PhantomData<T>);
+
+    impl<'de, T> de::Visitor<'de> for Present<T>
+    where
+        T: Deserialize<'de>,
+    {
+        type Value = Option<T>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+            formatter.write_str("un valor presente no nulo (o ausencia del campo)")
+        }
+
+        fn visit_none<E>(self) -> Result<Self::Value, E>
+        where
+            E: de::Error,
+        {
+            Err(E::custom(
+                "null explícito no permitido: omitir el campo para usar el valor por defecto",
+            ))
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E>
+        where
+            E: de::Error,
+        {
+            Err(E::custom(
+                "null explícito no permitido: omitir el campo para usar el valor por defecto",
+            ))
+        }
+
+        fn visit_some<D2>(self, deserializer: D2) -> Result<Self::Value, D2::Error>
+        where
+            D2: Deserializer<'de>,
+        {
+            T::deserialize(deserializer).map(Some)
+        }
+    }
+
+    deserializer.deserialize_option(Present(std::marker::PhantomData))
+}
+
+/// `mode` de compose como string o número, normalizado por
+/// [`parse_octal_mode`] a la representación interna (octal ya decodificado).
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum ModeValue {
+    Text(String),
+    Number(u64),
+}
+
+/// `uid`/`gid` de compose como string o número, normalizado por
+/// [`parse_u32`] a entero decimal sin signo.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum UidGid {
+    Text(String),
+    Number(u64),
 }
 
 /// Servicio reducido a sus entradas `configs:`.
 #[derive(Debug, Deserialize, Default)]
 struct ServiceDef {
     #[serde(default)]
-    configs: Option<Vec<serde_yaml::Value>>,
+    configs: Option<Vec<ConfigEntry>>,
 }
 
 /// Entrada `configs:` de un servicio (sintaxis corta o larga).
@@ -713,46 +886,46 @@ fn compose_files(labels: &HashMap<String, String>, resolved: &ResolvedCompose) -
 ///
 /// Merge simplificado: mapa top-level `configs` last-wins; `configs` del
 /// servicio se fusionan por `source` last-wins.
-fn read_and_merge(files: &[PathBuf]) -> Result<ComposeDoc, ComposeConfigsError> {
-    let mut configs: BTreeMap<String, serde_yaml::Value> = BTreeMap::new();
+fn read_and_merge(files: &[PathBuf]) -> Result<MergedCompose, ComposeConfigsError> {
+    let mut configs: BTreeMap<String, ConfigEntry> = BTreeMap::new();
     let mut services: BTreeMap<String, ServiceDef> = BTreeMap::new();
+    let options = compose_yaml_options();
     for path in files {
         let text = std::fs::read_to_string(path).map_err(|e| ComposeConfigsError::Io {
             path: path.display().to_string(),
             source: e,
         })?;
         let doc: ComposeDoc =
-            serde_yaml::from_str(&text).map_err(|e| ComposeConfigsError::Parse {
-                path: path.display().to_string(),
-                message: e.to_string(),
+            serde_saphyr::from_str_with_options(&text, options.clone()).map_err(|e| {
+                ComposeConfigsError::Parse {
+                    path: path.display().to_string(),
+                    message: e.to_string(),
+                }
             })?;
-        for (k, v) in doc.configs {
+        let (doc_configs, doc_services) = doc.into_parts();
+        for (k, v) in doc_configs {
             configs.insert(k, v);
         }
-        for (k, v) in doc.services {
+        for (k, v) in doc_services {
             services.insert(k, v);
         }
     }
-    Ok(ComposeDoc { configs, services })
+    Ok(MergedCompose { configs, services })
 }
 
 /// Extrae el `content:` inline de una definición top-level de config.
 ///
-/// - `Ok(None)` para `file:`, `external: true` u otras formas sin `content:`
-///   (fuera de scope: se saltan sin abortar, conservando el comportamiento
-///   actual).
-/// - `Err` si `content:` está presente pero no es una cadena (fail-closed).
-fn inline_content(def: &serde_yaml::Value) -> Result<Option<String>, String> {
-    let Some(map) = def.as_mapping() else {
-        return Ok(None);
-    };
-    let Some(content) = map.get(serde_yaml::Value::String("content".into())) else {
-        return Ok(None);
-    };
-    content
-        .as_str()
-        .map(|s| Some(s.to_string()))
-        .ok_or_else(|| "content: debe ser una cadena (fail-closed)".to_string())
+/// - `Ok(None)` para `file:`, `external: true`, strings simples, nulos u
+///   otras formas sin `content:` (fuera de scope: se saltan sin abortar,
+///   conservando el comportamiento actual).
+/// - La forma no-string de `content:` queda rechazada en la deserialización
+///   tipada (fail-closed) porque `ConfigDetail.content` es `Option<String>`.
+fn inline_content(def: &ConfigEntry) -> Result<Option<String>, String> {
+    match def {
+        ConfigEntry::Detail(detail) => Ok(detail.content.clone()),
+        // String simple o valor en blanco: sin `content:` inline.
+        ConfigEntry::Name(_) | ConfigEntry::Empty(()) => Ok(None),
+    }
 }
 
 /// Parsea una entrada `configs:` de un servicio (corta o larga).
@@ -760,44 +933,39 @@ fn inline_content(def: &serde_yaml::Value) -> Result<Option<String>, String> {
 /// `Err` con un mensaje descriptivo si la entrada es inválida o si
 /// `mode`/`uid`/`gid` no se pueden interpretar (fail-closed, sin fallback
 /// silencioso a defaults).
-fn parse_service_config_entry(raw: &serde_yaml::Value) -> Result<ServiceConfigEntry, String> {
+fn parse_service_config_entry(raw: &ConfigEntry) -> Result<ServiceConfigEntry, String> {
     match raw {
         // Sintaxis corta: `- name`.
-        serde_yaml::Value::String(name) => Ok(ServiceConfigEntry {
+        ConfigEntry::Name(name) => Ok(ServiceConfigEntry {
             source: name.clone(),
             target: None,
             mode: None,
             uid: None,
             gid: None,
         }),
-        serde_yaml::Value::Mapping(map) => {
-            let source = map
-                .get(serde_yaml::Value::String("source".into()))
-                .and_then(|v| v.as_str())
+        ConfigEntry::Detail(detail) => {
+            let source = detail
+                .source
+                .as_deref()
                 .ok_or("entrada 'configs' sin 'source' válido")?
                 .to_string();
-            let target = map
-                .get(serde_yaml::Value::String("target".into()))
-                .map(|v| {
-                    v.as_str()
-                        .map(str::to_string)
-                        .ok_or("'target' debe ser una cadena")
-                })
-                .transpose()?;
-            let mode = match map.get(serde_yaml::Value::String("mode".into())) {
+            // `target` ya se deserializó como Option<String>; su presencia con
+            // tipo no-string habría fallado antes en la deserialización tipada.
+            let target = detail.target.clone();
+            let mode = match &detail.mode {
                 None => None,
                 Some(v) => Some(parse_octal_mode(v).ok_or_else(|| {
                     format!("'mode' inválido ({v:?}): se esperaba octal (p. ej. 0400)")
                 })?),
             };
-            let uid = match map.get(serde_yaml::Value::String("uid".into())) {
+            let uid = match &detail.uid {
                 None => None,
                 Some(v) => Some(
                     parse_u32(v)
                         .ok_or_else(|| format!("'uid' inválido ({v:?}): entero decimal"))?,
                 ),
             };
-            let gid = match map.get(serde_yaml::Value::String("gid".into())) {
+            let gid = match &detail.gid {
                 None => None,
                 Some(v) => Some(
                     parse_u32(v)
@@ -812,27 +980,34 @@ fn parse_service_config_entry(raw: &serde_yaml::Value) -> Result<ServiceConfigEn
                 gid,
             })
         }
-        _ => Err("entrada 'configs' no reconocida (se esperaba nombre o mapa)".to_string()),
+        // `~`/null/omitido: no es una entrada de servicio válida.
+        ConfigEntry::Empty(()) => {
+            Err("entrada 'configs' no reconocida (se esperaba nombre o mapa)".to_string())
+        }
     }
 }
 
 /// Interpreta un `mode` de compose como octal (convención documentada de
 /// compose, p. ej. `mode: 0400`, que YAML parsea como entero decimal 400).
-fn parse_octal_mode(v: &serde_yaml::Value) -> Option<u32> {
+///
+/// Con `serde-saphyr` + `leading_zero_numbers_as_strings`, `0440` llega como
+/// `Text("0440")` y `440` como `Number(440)`. En ambos casos la
+/// representación textual se reinterpreta como octal (igual que antes), por
+/// lo que `440` → `0o440` (288) y `"0440"` → `0o440`. El prefijo `0o` se
+/// acepta por si el valor llega ya en notación YAML 1.2 explícita.
+fn parse_octal_mode(v: &ModeValue) -> Option<u32> {
     let text = match v {
-        serde_yaml::Value::Number(n) => n.to_string(),
-        serde_yaml::Value::String(s) => s.trim().trim_start_matches("0o").to_string(),
-        _ => return None,
+        ModeValue::Number(n) => n.to_string(),
+        ModeValue::Text(s) => s.trim().trim_start_matches("0o").to_string(),
     };
     u32::from_str_radix(&text, 8).ok()
 }
 
 /// Parsea un `uid`/`gid` de compose (entero YAML o string decimal).
-fn parse_u32(v: &serde_yaml::Value) -> Option<u32> {
+fn parse_u32(v: &UidGid) -> Option<u32> {
     match v {
-        serde_yaml::Value::Number(n) => n.as_u64().map(|n| u32::try_from(n).ok())?,
-        serde_yaml::Value::String(s) => s.trim().parse().ok(),
-        _ => None,
+        UidGid::Number(n) => u32::try_from(*n).ok(),
+        UidGid::Text(s) => s.trim().parse().ok(),
     }
 }
 
@@ -1292,6 +1467,273 @@ services:
         assert_eq!(plan[0].mode, 0o440);
         assert_eq!(plan[0].uid, 1000);
         assert_eq!(plan[0].gid, 1000);
+    }
+
+    #[test]
+    fn detect_long_syntax_should_accept_decimal_mode_and_numeric_uid_gid() {
+        let (_root, labels) = stack_fixture(&[(
+            "compose.yaml",
+            r#"
+configs:
+  appconf:
+    content: 'x'
+services:
+  web:
+    image: alpine
+    configs:
+      - source: appconf
+        mode: 440
+        uid: "1000"
+        gid: 1000
+"#,
+        )]);
+        let plan = plan_with(&labels);
+        assert_eq!(
+            plan[0].mode, 0o440,
+            "mode decimal 440 se interpreta como octal"
+        );
+        assert_eq!(plan[0].uid, 1000);
+        assert_eq!(plan[0].gid, 1000);
+    }
+
+    #[test]
+    fn detect_top_level_string_entry_should_be_ignored_without_content() {
+        // Forma `configs: { simple: mi-config }`: sin `content:` inline, la
+        // entrada se conserva como nombre sin detalle y no genera plan.
+        let (_root, labels) = stack_fixture(&[(
+            "compose.yaml",
+            r"
+configs:
+  simple: mi-config
+services:
+  web:
+    image: alpine
+    configs:
+      - simple
+",
+        )]);
+        assert!(
+            plan_with(&labels).is_empty(),
+            "una entrada top-level en string simple no tiene content inline"
+        );
+    }
+
+    #[test]
+    fn detect_should_treat_empty_service_configs_as_no_configs() {
+        let (_root, labels) = stack_fixture(&[(
+            "compose.yaml",
+            r"
+configs:
+  appconf:
+    content: 'x'
+services:
+  web:
+    image: alpine
+    configs:
+",
+        )]);
+        assert!(plan_with(&labels).is_empty());
+    }
+
+    #[test]
+    fn detect_should_treat_empty_top_level_configs_as_no_configs() {
+        let (_root, labels) = stack_fixture(&[(
+            "compose.yaml",
+            r"
+configs:
+services:
+  web:
+    image: alpine
+",
+        )]);
+        assert!(plan_with(&labels).is_empty());
+    }
+
+    #[test]
+    fn paths_should_fail_closed_on_service_entry_without_source() {
+        let (_root, labels) = stack_fixture(&[(
+            "compose.yaml",
+            r"
+configs:
+  appconf:
+    content: 'x'
+services:
+  web:
+    image: alpine
+    configs:
+      - target: /x.txt
+",
+        )]);
+        let err = plan_err(&labels);
+        assert!(matches!(err, ComposeConfigsError::Parse { .. }), "{err:?}");
+    }
+
+    // ── Null explícito presente ≠ ausente (fail-closed, pre-migración) ──
+
+    #[test]
+    fn paths_should_fail_closed_on_null_top_level_content() {
+        let (_root, labels) = stack_fixture(&[(
+            "compose.yaml",
+            r"
+configs:
+  appconf:
+    content: null
+services:
+  web:
+    image: alpine
+    configs:
+      - appconf
+",
+        )]);
+        let err = plan_err(&labels);
+        assert!(matches!(err, ComposeConfigsError::Parse { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn paths_should_fail_closed_on_null_service_target() {
+        let (_root, labels) = stack_fixture(&[(
+            "compose.yaml",
+            r"
+configs:
+  appconf:
+    content: 'x'
+services:
+  web:
+    image: alpine
+    configs:
+      - source: appconf
+        target: null
+",
+        )]);
+        let err = plan_err(&labels);
+        assert!(matches!(err, ComposeConfigsError::Parse { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn paths_should_fail_closed_on_null_service_mode() {
+        let (_root, labels) = stack_fixture(&[(
+            "compose.yaml",
+            r"
+configs:
+  appconf:
+    content: 'x'
+services:
+  web:
+    image: alpine
+    configs:
+      - source: appconf
+        mode: null
+",
+        )]);
+        let err = plan_err(&labels);
+        assert!(matches!(err, ComposeConfigsError::Parse { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn paths_should_fail_closed_on_null_service_uid() {
+        let (_root, labels) = stack_fixture(&[(
+            "compose.yaml",
+            r"
+configs:
+  appconf:
+    content: 'x'
+services:
+  web:
+    image: alpine
+    configs:
+      - source: appconf
+        uid: null
+",
+        )]);
+        let err = plan_err(&labels);
+        assert!(matches!(err, ComposeConfigsError::Parse { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn paths_should_fail_closed_on_null_service_gid() {
+        let (_root, labels) = stack_fixture(&[(
+            "compose.yaml",
+            r"
+configs:
+  appconf:
+    content: 'x'
+services:
+  web:
+    image: alpine
+    configs:
+      - source: appconf
+        gid: null
+",
+        )]);
+        let err = plan_err(&labels);
+        assert!(matches!(err, ComposeConfigsError::Parse { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn paths_should_fail_closed_on_null_tilde_top_level_content() {
+        // `~` es el mismo null explícito que `null`: también fail-closed.
+        let (_root, labels) = stack_fixture(&[(
+            "compose.yaml",
+            r"
+configs:
+  appconf:
+    content: ~
+services:
+  web:
+    image: alpine
+    configs:
+      - appconf
+",
+        )]);
+        let err = plan_err(&labels);
+        assert!(matches!(err, ComposeConfigsError::Parse { .. }), "{err:?}");
+    }
+
+    // Decisión consciente post-migración (ver docs/): la deserialización
+    // tipada valida TODO el documento; una def top-level NO referenciada con
+    // campo mal tipado hace fallar el parseo completo (Parse), en vez de
+    // ignorarse como con `serde_yaml::Value` + lookup perezoso.
+    #[test]
+    fn paths_should_fail_closed_on_unreferenced_non_string_top_level_content() {
+        let (_root, labels) = stack_fixture(&[(
+            "compose.yaml",
+            r"
+configs:
+  other:
+    content: 1234
+services:
+  web:
+    image: alpine
+",
+        )]);
+        let err = plan_err(&labels);
+        assert!(matches!(err, ComposeConfigsError::Parse { .. }), "{err:?}");
+    }
+
+    // Decisión consciente post-migración (ver docs/ + compose_yaml_options):
+    // `DuplicateKeyPolicy::LastWins` conserva el last-wins de `serde_yaml` en
+    // mapas (nombres de config/servicio). Dentro de un mapping de detalle,
+    // la deserialización tipada vía enum `#[serde(untagged)]` hace que
+    // saphyr rechace la clave duplicada como `Parse` (fail-closed), más
+    // estricto que el `Value` DOM perezoso anterior. Se acepta esta rigidez.
+    #[test]
+    fn paths_should_fail_closed_on_duplicate_detail_field() {
+        let (_root, labels) = stack_fixture(&[(
+            "compose.yaml",
+            r"
+configs:
+  appconf:
+    content: 'uno'
+    content: 'dos'
+services:
+  web:
+    image: alpine
+    configs:
+      - appconf
+",
+        )]);
+        let err = plan_err(&labels);
+        assert!(matches!(err, ComposeConfigsError::Parse { .. }), "{err:?}");
     }
 
     // ── Resolución por labels de compose ─────────────────────

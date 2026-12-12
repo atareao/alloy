@@ -51,11 +51,17 @@ fn read_secret(name: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// Parsea el contenido de `config.yaml` con `serde-saphyr`, en modo best-effort:
+/// YAML inválido (o vacío) devuelve los valores por defecto, sin error ni panic.
+fn parse_config_yaml(text: &str) -> Config {
+    serde_saphyr::from_str(text).unwrap_or_default()
+}
+
 impl Config {
     pub fn load() -> Self {
         let mut cfg: Config = fs::read_to_string("config.yaml")
             .ok()
-            .and_then(|c| serde_yaml::from_str(&c).ok())
+            .map(|c| parse_config_yaml(&c))
             .unwrap_or_default();
         if let Ok(v) = std::env::var("HOST") {
             cfg.host = Some(v);
@@ -321,9 +327,25 @@ mod tests {
 host: "127.0.0.1"
 port: 8080
 "#;
-        let cfg: Config = serde_yaml::from_str(yaml).unwrap();
+        let cfg = parse_config_yaml(yaml);
         assert_eq!(cfg.host(), "127.0.0.1");
         assert_eq!(cfg.port(), 8080);
+    }
+
+    #[test]
+    fn test_config_yaml_invalid_falls_back_to_defaults() {
+        // YAML malformado: best-effort, defaults sin panic.
+        let cfg = parse_config_yaml("port: [\n");
+        assert_eq!(cfg.host(), "0.0.0.0");
+        assert_eq!(cfg.port(), 3066);
+    }
+
+    #[test]
+    fn test_config_yaml_empty_falls_back_to_defaults() {
+        // Contenido vacío (p. ej. fichero ausente leído como ""): defaults.
+        let cfg = parse_config_yaml("");
+        assert_eq!(cfg.host(), "0.0.0.0");
+        assert_eq!(cfg.port(), 3066);
     }
 
     // ── Redaction of notification secrets ────────────────────
